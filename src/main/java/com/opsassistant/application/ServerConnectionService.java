@@ -68,8 +68,16 @@ public class ServerConnectionService {
         secretStore.putServerPassword(serverId, password);
     }
 
+    public void saveServerPassword(String serverId, String password, boolean persistToVault) {
+        secretStore.saveServerPassword(serverId, password, persistToVault);
+    }
+
     public void setSessionPassphrase(String serverId, String passphrase) {
         secretStore.putServerPassphrase(serverId, passphrase);
+    }
+
+    public void saveServerPassphrase(String serverId, String passphrase, boolean persistToVault) {
+        secretStore.saveServerPassphrase(serverId, passphrase, persistToVault);
     }
 
     public Optional<String> getSessionPassword(String serverId) {
@@ -78,6 +86,30 @@ public class ServerConnectionService {
 
     public Optional<String> getSessionPassphrase(String serverId) {
         return secretStore.getServerPassphrase(serverId);
+    }
+
+    public boolean hasSavedPassword(String serverId) {
+        return secretStore.hasServerPassword(serverId);
+    }
+
+    public boolean isPasswordPersisted(String serverId) {
+        return secretStore.isServerPasswordPersisted(serverId);
+    }
+
+    public boolean hasSavedPassphrase(String serverId) {
+        return secretStore.hasServerPassphrase(serverId);
+    }
+
+    public boolean isPassphrasePersisted(String serverId) {
+        return secretStore.isServerPassphrasePersisted(serverId);
+    }
+
+    public void clearServerPassword(String serverId) {
+        secretStore.clearServerPassword(serverId);
+    }
+
+    public void clearServerPassphrase(String serverId) {
+        secretStore.clearServerPassphrase(serverId);
     }
 
     public void addStateListener(BiConsumer<ServerProfile, ConnectionState> listener) {
@@ -159,11 +191,17 @@ public class ServerConnectionService {
     }
 
     public void testConnection(ServerProfile profile,
-                               String password,
-                               String passphrase,
+                               String passwordOverride,
+                               String passphraseOverride,
                                HostKeyPromptCallback uiHostKeyCallback) {
         validateProfile(profile);
         ServerProfile effective = repository.findById(profile.getId()).orElse(profile);
+        String password = (passwordOverride != null && !passwordOverride.isEmpty())
+                ? passwordOverride
+                : secretStore.getServerPassword(effective.getId()).orElse(null);
+        String passphrase = (passphraseOverride != null && !passphraseOverride.isEmpty())
+                ? passphraseOverride
+                : secretStore.getServerPassphrase(effective.getId()).orElse(null);
         try (SftpGateway testGateway = gatewayFactory.get()) {
             HostKeyPromptCallback persistingCallback = new HostKeyPromptCallback() {
                 @Override

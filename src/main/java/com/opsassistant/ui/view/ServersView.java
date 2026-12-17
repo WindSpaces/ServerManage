@@ -5,6 +5,7 @@ import com.opsassistant.domain.server.AuthType;
 import com.opsassistant.domain.server.ServerProfile;
 import com.opsassistant.infrastructure.sftp.SftpException;
 import com.opsassistant.ui.component.EditorSubPanel;
+import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.UiDialogs;
 import javafx.application.Platform;
 import javafx.collections.FXCollections;
@@ -12,6 +13,7 @@ import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
@@ -21,9 +23,11 @@ import javafx.scene.control.ScrollPane;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 import javafx.stage.Window;
@@ -51,8 +55,12 @@ public class ServersView extends VBox {
     private final TextField usernameField = new TextField();
     private final ComboBox<AuthType> authTypeCombo = new ComboBox<>(FXCollections.observableArrayList(AuthType.values()));
     private final PasswordField passwordField = new PasswordField();
+    private final CheckBox rememberPasswordCheck = new CheckBox("加密保存密码");
+    private final Button clearPasswordBtn = new Button("清除已存");
     private final TextField keyPathField = new TextField();
     private final PasswordField passphraseField = new PasswordField();
+    private final CheckBox rememberPassphraseCheck = new CheckBox("加密保存口令");
+    private final Button clearPassphraseBtn = new Button("清除已存");
     private final TextField defaultDirField = new TextField("/");
     private final TextField fingerprintField = new TextField();
     private final TextArea notesArea = new TextArea();
@@ -76,8 +84,9 @@ public class ServersView extends VBox {
         Label title = new Label("服务器连接管理");
         title.getStyleClass().add("page-title");
 
-        Label subtitle = new Label("管理 Linux SSH/SFTP 连接配置。密码与私钥口令仅保存在当前会话内存中，绝不写入数据库或日志。");
+        Label subtitle = new Label("管理 Linux SSH/SFTP 连接配置。支持勾选本机加密保存密码/口令（Windows DPAPI + AES-256-GCM，仅当前系统用户可解密，绝不写入数据库或日志）。");
         subtitle.getStyleClass().add("muted-text");
+        subtitle.setWrapText(true);
 
         ScrollPane formBody = buildFormBody();
         this.editorSubPanel = new EditorSubPanel(
@@ -110,8 +119,10 @@ public class ServersView extends VBox {
         usernameField.textProperty().addListener((o, ov, nv) -> mark.run());
         authTypeCombo.valueProperty().addListener((o, ov, nv) -> mark.run());
         passwordField.textProperty().addListener((o, ov, nv) -> mark.run());
+        rememberPasswordCheck.selectedProperty().addListener((o, ov, nv) -> mark.run());
         keyPathField.textProperty().addListener((o, ov, nv) -> mark.run());
         passphraseField.textProperty().addListener((o, ov, nv) -> mark.run());
+        rememberPassphraseCheck.selectedProperty().addListener((o, ov, nv) -> mark.run());
         defaultDirField.textProperty().addListener((o, ov, nv) -> mark.run());
         notesArea.textProperty().addListener((o, ov, nv) -> mark.run());
     }
@@ -158,7 +169,9 @@ public class ServersView extends VBox {
                     ServerProfile active = ctx.getServerConnectionService().getActiveServer();
                     boolean isConn = active != null && active.getId().equals(item.getId())
                             && ctx.getServerConnectionService().isConnected();
-                    setText((isConn ? "● " : "") + item.getName() + "\n"
+                    boolean hasVaultCred = ctx.getServerConnectionService().isPasswordPersisted(item.getId())
+                            || ctx.getServerConnectionService().isPassphrasePersisted(item.getId());
+                    setText((isConn ? "● " : "") + item.getName() + (hasVaultCred ? "  🔒" : "") + "\n"
                             + item.getUsername() + "@" + item.getHost() + ":" + item.getPort());
                 }
             }
@@ -193,9 +206,48 @@ public class ServersView extends VBox {
         nameField.setPromptText("例如：prod-order-01");
         hostField.setPromptText("主机名或 IP，例如：192.168.1.100");
         usernameField.setPromptText("Linux 用户名，例如：deploy");
-        passwordField.setPromptText("仅当前会话保存在内存，不持久化");
+        passwordField.setPromptText("输入服务器登录密码（勾选右侧“加密保存密码”重启免输）");
+        rememberPasswordCheck.setMinWidth(Region.USE_PREF_SIZE);
+        rememberPasswordCheck.setTooltip(new Tooltip("勾选后通过 Windows DPAPI + AES-256-GCM 加密存入本机受限保险库，重启应用无需重输"));
+        clearPasswordBtn.getStyleClass().add("secondary-button");
+        clearPasswordBtn.setMinWidth(Region.USE_PREF_SIZE);
+        clearPasswordBtn.setOnAction(e -> {
+            if (editingProfile != null) {
+                ctx.getServerConnectionService().clearServerPassword(editingProfile.getId());
+            }
+            loadingForm = true;
+            try {
+                passwordField.clear();
+                rememberPasswordCheck.setSelected(false);
+                updateCredentialHints();
+            } finally {
+                loadingForm = false;
+            }
+            refreshList();
+            statusLabel.setText("已清除该服务器已保存的登录密码。");
+        });
+
         keyPathField.setPromptText("仅保存私钥文件路径，不保存私钥内容");
-        passphraseField.setPromptText("若私钥无口令可留空（仅内存）");
+        passphraseField.setPromptText("若私钥无口令可留空（勾选右侧可本机加密保存）");
+        rememberPassphraseCheck.setMinWidth(Region.USE_PREF_SIZE);
+        rememberPassphraseCheck.setTooltip(new Tooltip("勾选后通过 Windows DPAPI + AES-256-GCM 加密存入本机受限保险库，重启应用无需重输"));
+        clearPassphraseBtn.getStyleClass().add("secondary-button");
+        clearPassphraseBtn.setMinWidth(Region.USE_PREF_SIZE);
+        clearPassphraseBtn.setOnAction(e -> {
+            if (editingProfile != null) {
+                ctx.getServerConnectionService().clearServerPassphrase(editingProfile.getId());
+            }
+            loadingForm = true;
+            try {
+                passphraseField.clear();
+                rememberPassphraseCheck.setSelected(false);
+                updateCredentialHints();
+            } finally {
+                loadingForm = false;
+            }
+            refreshList();
+            statusLabel.setText("已清除该服务器已保存的私钥口令。");
+        });
         defaultDirField.setPromptText("例如：/opt/order-service/releases");
         fingerprintField.setEditable(false);
         fingerprintField.setPromptText("首次连接确认后自动记录 SHA-256 指纹");
@@ -216,6 +268,7 @@ public class ServersView extends VBox {
             }
         });
         authTypeCombo.valueProperty().addListener((obs, o, n) -> updateAuthFieldState());
+        FrostedComboPopup.install(authTypeCombo);
 
         chooseKeyBtn.getStyleClass().add("secondary-button");
         chooseKeyBtn.setOnAction(e -> {
@@ -247,12 +300,20 @@ public class ServersView extends VBox {
         addRow(grid, row++, "端口 *", portField);
         addRow(grid, row++, "用户名 *", usernameField);
         addRow(grid, row++, "认证方式", authTypeCombo);
-        addRow(grid, row++, "登录密码（会话）", passwordField);
+
+        HBox pwdRow = new HBox(8, passwordField, rememberPasswordCheck, clearPasswordBtn);
+        pwdRow.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(passwordField, Priority.ALWAYS);
+        addRow(grid, row++, "登录密码", pwdRow);
 
         HBox keyRow = new HBox(8, keyPathField, chooseKeyBtn);
         HBox.setHgrow(keyPathField, Priority.ALWAYS);
         addRow(grid, row++, "私钥文件路径", keyRow);
-        addRow(grid, row++, "私钥口令（会话）", passphraseField);
+
+        HBox passRow = new HBox(8, passphraseField, rememberPassphraseCheck, clearPassphraseBtn);
+        passRow.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(passphraseField, Priority.ALWAYS);
+        addRow(grid, row++, "私钥口令", passRow);
         addRow(grid, row++, "默认远程目录", defaultDirField);
 
         HBox fpRow = new HBox(8, fingerprintField, clearFingerprintBtn);
@@ -263,7 +324,9 @@ public class ServersView extends VBox {
         GridPane.setHgrow(nameField, Priority.ALWAYS);
         GridPane.setHgrow(hostField, Priority.ALWAYS);
         GridPane.setHgrow(usernameField, Priority.ALWAYS);
+        GridPane.setHgrow(pwdRow, Priority.ALWAYS);
         GridPane.setHgrow(keyRow, Priority.ALWAYS);
+        GridPane.setHgrow(passRow, Priority.ALWAYS);
         GridPane.setHgrow(fpRow, Priority.ALWAYS);
         GridPane.setHgrow(notesArea, Priority.ALWAYS);
 
@@ -407,13 +470,16 @@ public class ServersView extends VBox {
             usernameField.setText("");
             authTypeCombo.setValue(AuthType.PASSWORD);
             passwordField.setText("");
+            rememberPasswordCheck.setSelected(true);
             keyPathField.setText("");
             passphraseField.setText("");
+            rememberPassphraseCheck.setSelected(false);
             defaultDirField.setText("/");
             fingerprintField.setText("");
             notesArea.setText("");
             statusLabel.setText("填写服务器地址与认证信息后，可先点击“测试连接”或直接“连接服务器”。");
             updateAuthFieldState();
+            updateCredentialHints();
             clearDirty();
             nameField.requestFocus();
         } finally {
@@ -430,15 +496,19 @@ public class ServersView extends VBox {
             portField.setText(String.valueOf(p.getPort()));
             usernameField.setText(p.getUsername() == null ? "" : p.getUsername());
             authTypeCombo.setValue(p.getAuthType());
-            passwordField.setText(ctx.getServerConnectionService().getSessionPassword(p.getId()).orElse(""));
+            // Never populate plaintext saved passwords into UI controls; keep empty and auto-use vault credential on connect
+            passwordField.setText("");
+            rememberPasswordCheck.setSelected(ctx.getServerConnectionService().isPasswordPersisted(p.getId()));
             keyPathField.setText(p.getPrivateKeyPath() == null ? "" : p.getPrivateKeyPath());
-            passphraseField.setText(ctx.getServerConnectionService().getSessionPassphrase(p.getId()).orElse(""));
+            passphraseField.setText("");
+            rememberPassphraseCheck.setSelected(ctx.getServerConnectionService().isPassphrasePersisted(p.getId()));
             defaultDirField.setText(p.getDefaultRemoteDir() == null ? "/" : p.getDefaultRemoteDir());
             String fp = p.getHostKeyFingerprint();
             fingerprintField.setText(fp == null || fp.isBlank() ? "" : (p.getHostKeyAlgorithm() + " " + fp));
             notesArea.setText(p.getNotes() == null ? "" : p.getNotes());
             statusLabel.setText("");
             updateAuthFieldState();
+            updateCredentialHints();
             clearDirty();
         } finally {
             loadingForm = false;
@@ -448,9 +518,40 @@ public class ServersView extends VBox {
     private void updateAuthFieldState() {
         boolean isPwd = authTypeCombo.getValue() == AuthType.PASSWORD;
         passwordField.setDisable(!isPwd);
+        rememberPasswordCheck.setDisable(!isPwd);
+        clearPasswordBtn.setDisable(!isPwd);
         keyPathField.setDisable(isPwd);
         chooseKeyBtn.setDisable(isPwd);
         passphraseField.setDisable(isPwd);
+        rememberPassphraseCheck.setDisable(isPwd);
+        clearPassphraseBtn.setDisable(isPwd);
+    }
+
+    private void updateCredentialHints() {
+        String id = editingProfile == null ? null : editingProfile.getId();
+        boolean pwdPersisted = id != null && ctx.getServerConnectionService().isPasswordPersisted(id);
+        boolean pwdInMem = id != null && ctx.getServerConnectionService().hasSavedPassword(id);
+        if (pwdPersisted) {
+            passwordField.setPromptText("🔒 已加密保存（留空直接沿用已存密码，输入新密码可覆盖）");
+        } else if (pwdInMem) {
+            passwordField.setPromptText("当前会话已缓存密码（勾选右侧并保存可加密持久化）");
+        } else {
+            passwordField.setPromptText("输入服务器登录密码（勾选右侧“加密保存密码”重启免输）");
+        }
+        clearPasswordBtn.setVisible(pwdInMem);
+        clearPasswordBtn.setManaged(pwdInMem);
+
+        boolean passPersisted = id != null && ctx.getServerConnectionService().isPassphrasePersisted(id);
+        boolean passInMem = id != null && ctx.getServerConnectionService().hasSavedPassphrase(id);
+        if (passPersisted) {
+            passphraseField.setPromptText("🔒 已加密保存（留空直接沿用已存口令，输入新口令可覆盖）");
+        } else if (passInMem) {
+            passphraseField.setPromptText("当前会话已缓存口令（勾选右侧并保存可加密持久化）");
+        } else {
+            passphraseField.setPromptText("若私钥无口令可留空（勾选右侧可本机加密保存）");
+        }
+        clearPassphraseBtn.setVisible(passInMem);
+        clearPassphraseBtn.setManaged(passInMem);
     }
 
     private ServerProfile collectForm() {
@@ -476,13 +577,36 @@ public class ServersView extends VBox {
         try {
             ServerProfile p = collectForm();
             ctx.getServerConnectionService().saveProfile(p);
-            ctx.getServerConnectionService().setSessionPassword(p.getId(), passwordField.getText());
-            ctx.getServerConnectionService().setSessionPassphrase(p.getId(), passphraseField.getText());
+            String enteredPwd = passwordField.getText();
+            String enteredPass = passphraseField.getText();
+            ctx.getServerConnectionService().saveServerPassword(p.getId(), enteredPwd, rememberPasswordCheck.isSelected());
+            ctx.getServerConnectionService().saveServerPassphrase(p.getId(), enteredPass, rememberPassphraseCheck.isSelected());
+
+            loadingForm = true;
+            try {
+                // Wipe plaintext password from UI control after storing safely in memory/vault
+                passwordField.clear();
+                passphraseField.clear();
+                updateCredentialHints();
+            } finally {
+                loadingForm = false;
+            }
+
             isNewDraft = false;
             clearDirty();
             editorSubPanel.updateHeader(false, p.getName());
             refreshList();
-            statusLabel.setText("服务器配置已保存（不含密码/口令）。");
+
+            boolean persistedAny = ctx.getServerConnectionService().isPasswordPersisted(p.getId())
+                    || ctx.getServerConnectionService().isPassphrasePersisted(p.getId());
+            if (persistedAny) {
+                String encMode = ctx.getSecretStore().isVaultDpapiBacked()
+                        ? "Windows DPAPI + AES-256-GCM"
+                        : "AES-256-GCM";
+                statusLabel.setText("服务器配置已保存，凭据已通过 " + encMode + " 加密存入本机保险库。");
+            } else {
+                statusLabel.setText("服务器配置已保存（未持久化密码/口令，仅当前会话有效）。");
+            }
             return true;
         } catch (Exception e) {
             UiDialogs.showError(getWindow(), "保存失败", e.getMessage(), null);

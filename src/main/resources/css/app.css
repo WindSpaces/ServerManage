@@ -436,26 +436,56 @@
 }
 
 .combo-box-popup .list-view {
-    -fx-background-color: #151936;
-    -fx-border-color: rgba(168, 85, 247, 0.45);
+    -fx-background-color: rgba(16, 20, 48, 0.94);
+    -fx-control-inner-background: transparent;
+    -fx-control-inner-background-alt: transparent;
+    -fx-border-color: rgba(196, 181, 253, 0.48);
+    -fx-border-width: 1.2;
     -fx-border-radius: 10;
     -fx-background-radius: 10;
+    -fx-padding: 4;
+    -fx-effect: dropshadow(gaussian, rgba(4, 6, 20, 0.62), 20, 0.20, 0, 6);
 }
 
-.combo-box-popup .list-view .list-cell {
+.combo-box-popup .list-view.frosted-popup-list {
+    -fx-background-color: rgba(14, 18, 44, 0.72);
+}
+
+.combo-box-popup .list-view > .virtual-flow > .clipped-container > .sheet {
     -fx-background-color: transparent;
-    -fx-text-fill: #e2e8f0;
-    -fx-padding: 7 10 7 10;
 }
 
-.combo-box-popup .list-view .list-cell:hover {
-    -fx-background-color: rgba(139, 92, 246, 0.28);
+.combo-box-popup .list-view .list-cell,
+.combo-box-popup .list-view .list-cell:odd,
+.combo-box-popup .list-view .list-cell:filled {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-background-insets: 1 3 1 3;
+    -fx-border-insets: 1 3 1 3;
+    -fx-text-fill: #f1f5f9;
+    -fx-padding: 7 12 7 12;
+    -fx-cursor: hand;
+}
+
+.combo-box-popup .list-view .list-cell:filled:hover {
+    -fx-background-color: linear-gradient(to right, rgba(139, 92, 246, 0.84), rgba(168, 85, 247, 0.78), rgba(6, 182, 212, 0.72));
+    -fx-border-color: rgba(233, 213, 255, 0.82);
     -fx-text-fill: #ffffff;
+    -fx-font-weight: bold;
 }
 
-.combo-box-popup .list-view .list-cell:filled:selected,
+.combo-box-popup .list-view .list-cell:filled:selected {
+    -fx-background-color: linear-gradient(to right, #c4b5fd, #e9d5ff, #a5f3fc);
+    -fx-border-color: rgba(255, 255, 255, 0.55);
+    -fx-text-fill: #0f172a;
+    -fx-font-weight: bold;
+}
+
 .combo-box-popup .list-view .list-cell:filled:selected:hover {
-    -fx-background-color: linear-gradient(to right, #c4b5fd, #f0abfc, #a5f3fc);
+    -fx-background-color: linear-gradient(to right, #ddd6fe, #f5d0fe, #bae6fd);
+    -fx-border-color: #ffffff;
     -fx-text-fill: #0f172a;
     -fx-font-weight: bold;
 }
@@ -1080,6 +1110,80 @@
 .wallpaper-active .table-row-cell:odd,
 .wallpaper-active .list-cell:odd {
     -fx-background-color: rgba(255, 255, 255, 0.03);
+}
+
+/* Keep ComboBox dropdown popups frosted & legible with vibrant hover highlight (normal & wallpaper mode) */
+.combo-box-popup .list-view,
+.wallpaper-active .combo-box-popup .list-view {
+    -fx-background-color: rgba(16, 20, 48, 0.94);
+    -fx-control-inner-background: transparent;
+    -fx-control-inner-background-alt: transparent;
+    -fx-border-color: rgba(196, 181, 253, 0.52);
+    -fx-border-width: 1.2;
+    -fx-border-radius: 10;
+    -fx-background-radius: 10;
+    -fx-padding: 4;
+    -fx-effect: dropshadow(gaussian, rgba(4, 6, 20, 0.62), 20, 0.20, 0, 6);
+}
+
+.combo-box-popup .list-view.frosted-popup-list,
+.wallpaper-active .combo-box-popup .list-view.frosted-popup-list {
+    -fx-background-color: rgba(14, 18, 44, 0.72);
+}
+
+.combo-box-popup .list-view > .virtual-flow > .clipped-container > .sheet,
+.wallpaper-active .combo-box-popup .list-view > .virtual-flow > .clipped-container > .sheet {
+    -fx-background-color: transparent;
+}
+
+.combo-box-popup .list-view .list-cell,
+.combo-box-popup .list-view .list-cell:odd,
+.combo-box-popup .list-view > .virtual-flow > .clipped-container > .sheet > .list-cell,
+.combo-box-popup .list-view > .virtual-flow > .clipped-container > .sheet > .list-cell:odd,
+.wallpaper-active .combo-box-popup .list-view .list-cell,
+.wallpaper-active .combo-box-popup .list-view .list-cell:odd {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-background-insets: 1 3 1 3;
+    -fx-border-insets: 1 3 1 3;
+    -fx-text-fill: #f1f5f9;
+    -fx-padding: 7 12 7 12;
+    -fx-cursor: hand;
+}
+
+.combo-box-popup .list-view .list-cell:filled:hover,
+.combo-box-popup .list-view:focused .list-cell:filled:hover,
+.combo-box-popup .list-view > .virtual-flow > .clipped-container > .sheet > .list-cell:filled:hover,
+.combo-box-popup .list-view:focused > .virtual-flow > .clipped-container > .sheet > .list-cell:filled:hover,
+.wallpaper-active .combo-box-popup .list-view .list-cell:filled:hover {
+    -fx-background-color: linear-gradient(to right, rgba(139, 92, 246, 0.88), rgba(168, 85, 247, 0.82), rgba(6, 182, 212, 0.78));
+    -fx-border-color: rgba(233, 213, 255, 0.88);
+    -fx-text-fill: #ffffff;
+    -fx-font-weight: bold;
+}
+
+.combo-box-popup .list-view .list-cell:filled:selected,
+.combo-box-popup .list-view:focused .list-cell:filled:selected,
+.combo-box-popup .list-view > .virtual-flow > .clipped-container > .sheet > .list-cell:filled:selected,
+.combo-box-popup .list-view:focused > .virtual-flow > .clipped-container > .sheet > .list-cell:filled:selected,
+.wallpaper-active .combo-box-popup .list-view .list-cell:filled:selected {
+    -fx-background-color: linear-gradient(to right, #c4b5fd, #e9d5ff, #a5f3fc);
+    -fx-border-color: rgba(255, 255, 255, 0.60);
+    -fx-text-fill: #0f172a;
+    -fx-font-weight: bold;
+}
+
+.combo-box-popup .list-view .list-cell:filled:selected:hover,
+.combo-box-popup .list-view:focused .list-cell:filled:selected:hover,
+.combo-box-popup .list-view > .virtual-flow > .clipped-container > .sheet > .list-cell:filled:selected:hover,
+.combo-box-popup .list-view:focused > .virtual-flow > .clipped-container > .sheet > .list-cell:filled:selected:hover,
+.wallpaper-active .combo-box-popup .list-view .list-cell:filled:selected:hover {
+    -fx-background-color: linear-gradient(to right, #ddd6fe, #f5d0fe, #bae6fd);
+    -fx-border-color: #ffffff;
+    -fx-text-fill: #0f172a;
+    -fx-font-weight: bold;
 }
 
 .studio-backdrop {

@@ -14,6 +14,7 @@ import com.opsassistant.domain.server.ServerProfile;
 import com.opsassistant.infrastructure.ai.AiException;
 import com.opsassistant.infrastructure.browser.ChromeAppLauncher;
 import com.opsassistant.infrastructure.sftp.SftpException;
+import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.MarkdownView;
 import com.opsassistant.ui.component.UiDialogs;
 import javafx.application.Platform;
@@ -122,6 +123,7 @@ public class AssistantView extends VBox {
         lbl.setStyle("-fx-font-weight: bold;");
 
         chatProviderCombo.setPrefWidth(260);
+        FrostedComboPopup.install(chatProviderCombo);
         chatProviderCombo.setCellFactory(lv -> new ListCell<>() {
             @Override
             protected void updateItem(AiProviderProfile item, boolean empty) {

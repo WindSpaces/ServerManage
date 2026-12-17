@@ -7,6 +7,7 @@ import com.opsassistant.domain.ai.AiProviderProfile;
 import com.opsassistant.domain.ai.AiProviderType;
 import com.opsassistant.domain.ai.AiTestResult;
 import com.opsassistant.ui.component.EditorSubPanel;
+import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.UiDialogs;
 import javafx.application.Platform;
 import javafx.beans.property.SimpleStringProperty;
@@ -28,9 +29,11 @@ import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.TitledPane;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.DirectoryChooser;
 import javafx.stage.Window;
@@ -281,7 +284,8 @@ public class SettingsView extends VBox {
         formTitle.getStyleClass().add("muted-text");
 
         typeCombo.setMaxWidth(Double.MAX_VALUE);
-        typeCombo.setVisibleRowCount(16);
+        typeCombo.setVisibleRowCount(10);
+        FrostedComboPopup.install(typeCombo);
         typeCombo.setCellFactory(cb -> new ListCell<>() {
             @Override
             protected void updateItem(AiProviderType item, boolean empty) {
@@ -312,11 +316,13 @@ public class SettingsView extends VBox {
 
         chatModelCombo.setEditable(true);
         chatModelCombo.setMaxWidth(Double.MAX_VALUE);
+        FrostedComboPopup.install(chatModelCombo);
         chatModelCombo.setPromptText("点击“获取模型列表”后下拉选择，或直接输入模型名");
         chatEnabledCheck.selectedProperty().addListener((obs, o, enabled) -> chatModelCombo.setDisable(!enabled));
 
         embModelCombo.setEditable(true);
         embModelCombo.setMaxWidth(Double.MAX_VALUE);
+        FrostedComboPopup.install(embModelCombo);
         embModelCombo.setPromptText("点击“获取模型列表”后下拉选择向量模型，或手动输入");
         embEnabledCheck.selectedProperty().addListener((obs, o, enabled) -> embModelCombo.setDisable(!enabled));
 
@@ -419,13 +425,18 @@ public class SettingsView extends VBox {
 
         Label pathLbl = new Label("本地数据目录：" + ctx.getDataDir().toAbsolutePath());
         pathLbl.getStyleClass().add("muted-text");
+        pathLbl.setMinWidth(0);
+        pathLbl.setTooltip(new Tooltip(ctx.getDataDir().toAbsolutePath().toString()));
+        HBox.setHgrow(pathLbl, Priority.ALWAYS);
 
         Button exportBtn = new Button("导出全部知识库为 Markdown");
         exportBtn.getStyleClass().add("secondary-button");
+        exportBtn.setMinWidth(Region.USE_PREF_SIZE);
         exportBtn.setOnAction(e -> exportMarkdown());
 
         Button wipeBtn = new Button("删除全部本地数据");
         wipeBtn.getStyleClass().add("danger-button");
+        wipeBtn.setMinWidth(Region.USE_PREF_SIZE);
         wipeBtn.setOnAction(e -> wipeAllData());
 
         HBox row = new HBox(10, pathLbl, exportBtn, wipeBtn);
@@ -443,6 +454,7 @@ public class SettingsView extends VBox {
 
     private void configureProviderCombo(ComboBox<AiProviderProfile> combo, String emptyText) {
         combo.setPrefWidth(215);
+        FrostedComboPopup.install(combo);
         combo.setCellFactory(lv -> new ListCell<>() {
             @Override
             protected void updateItem(AiProviderProfile item, boolean empty) {

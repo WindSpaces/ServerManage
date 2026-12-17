@@ -85,8 +85,89 @@ class DatabaseAndRepositoryTest {
             // Wipe all local data removes encrypted vault too
             restarted.wipeAllLocalData();
             assertFalse(Files.exists(restarted.getSecretVault().getVaultFile()));
+            assertFalse(Files.exists(restarted.getSecretVault().getMasterKeyFile()));
         } finally {
             restarted.shutdown();
+        }
+    }
+
+    @Test
+    void optInEncryptedServerPasswordPersistsSecurelyWithoutPlaintextLeak(@TempDir Path tempDir) throws Exception {
+        String savedPwd = "Prod_SSH_Secret_!2026#XYZ";
+        String savedPassphrase = "Key_Passphrase_@9876";
+        String serverId;
+
+        AppContext ctx = new AppContext(tempDir);
+        try {
+            ServerProfile srv = new ServerProfile();
+            srv.setName("prod-secure-01");
+            srv.setHost("10.0.0.25");
+            srv.setPort(22);
+            srv.setUsername("ops");
+            srv.setAuthType(AuthType.PASSWORD);
+            ctx.getServerConnectionService().saveProfile(srv);
+            serverId = srv.getId();
+
+            ctx.getServerConnectionService().saveServerPassword(serverId, savedPwd, true);
+            ctx.getServerConnectionService().saveServerPassphrase(serverId, savedPassphrase, true);
+
+            assertTrue(ctx.getServerConnectionService().isPasswordPersisted(serverId));
+            assertTrue(ctx.getServerConnectionService().isPassphrasePersisted(serverId));
+
+            // 1. Plaintext must NEVER appear in SQLite DB, vault, or master key file
+            String dbRaw = new String(Files.readAllBytes(ctx.getDatabaseManager().getDbFile()), StandardCharsets.ISO_8859_1);
+            assertFalse(dbRaw.contains(savedPwd), "SQLite must never contain server password");
+            assertFalse(dbRaw.contains(savedPassphrase), "SQLite must never contain passphrase");
+
+            Path vaultFile = ctx.getSecretVault().getVaultFile();
+            Path keyFile = ctx.getSecretVault().getMasterKeyFile();
+            assertTrue(Files.exists(vaultFile), "Encrypted vault must exist");
+            assertTrue(Files.exists(keyFile), "Sealed master key file must exist");
+
+            byte[] vaultBytes = Files.readAllBytes(vaultFile);
+            String vaultRaw = new String(vaultBytes, StandardCharsets.ISO_8859_1);
+            assertTrue(vaultRaw.startsWith("OKV2"), "Vault must use hardened OKV2 format");
+            assertFalse(vaultRaw.contains(savedPwd), "Vault must not store plaintext password");
+            assertFalse(vaultRaw.contains(savedPassphrase), "Vault must not store plaintext passphrase");
+
+            String keyRaw = new String(Files.readAllBytes(keyFile), StandardCharsets.ISO_8859_1);
+            assertFalse(keyRaw.contains(savedPwd));
+            if (com.opsassistant.infrastructure.security.OsSecuritySupport.isWindows()) {
+                assertTrue(keyRaw.startsWith("OKD1"), "On Windows, master key should be sealed with DPAPI");
+                assertTrue(ctx.getSecretStore().isVaultDpapiBacked());
+            }
+        } finally {
+            ctx.shutdown();
+        }
+
+        // 2. Restart AppContext and verify saved credentials transparently restore
+        AppContext restarted = new AppContext(tempDir);
+        try {
+            assertTrue(restarted.getServerConnectionService().isPasswordPersisted(serverId));
+            assertTrue(restarted.getServerConnectionService().isPassphrasePersisted(serverId));
+            assertEquals(savedPwd, restarted.getServerConnectionService().getSessionPassword(serverId).orElseThrow());
+            assertEquals(savedPassphrase, restarted.getServerConnectionService().getSessionPassphrase(serverId).orElseThrow());
+
+            // 3. Opting out removes password from disk immediately
+            restarted.getServerConnectionService().saveServerPassword(serverId, "", false);
+            assertFalse(restarted.getServerConnectionService().isPasswordPersisted(serverId));
+            assertTrue(restarted.getServerConnectionService().getSessionPassword(serverId).isEmpty());
+        } finally {
+            restarted.shutdown();
+        }
+
+        // 4. Restart again and verify opted-out password stays erased while passphrase remains
+        AppContext thirdRun = new AppContext(tempDir);
+        try {
+            assertFalse(thirdRun.getServerConnectionService().isPasswordPersisted(serverId));
+            assertTrue(thirdRun.getServerConnectionService().getSessionPassword(serverId).isEmpty());
+            assertEquals(savedPassphrase, thirdRun.getServerConnectionService().getSessionPassphrase(serverId).orElseThrow());
+
+            // 5. Deleting profile clears all persisted credentials too
+            thirdRun.getServerConnectionService().deleteProfile(serverId);
+            assertTrue(thirdRun.getServerConnectionService().getSessionPassphrase(serverId).isEmpty());
+        } finally {
+            thirdRun.shutdown();
         }
     }
 }

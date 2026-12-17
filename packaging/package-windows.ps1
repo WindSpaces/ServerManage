@@ -18,9 +18,16 @@ if (-not [string]::IsNullOrWhiteSpace($WixHome) -and (Test-Path $WixHome)) {
 }
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
+[xml]$pomXml = Get-Content -Path (Join-Path $projectRoot "pom.xml") -Encoding UTF8
+$appVersion = $pomXml.project.version.Trim()
+if ([string]::IsNullOrWhiteSpace($appVersion)) {
+    throw "无法从 pom.xml 读取应用版本号"
+}
+$mainJarName = "ops-knowledge-sftp-$appVersion.jar"
+
 Push-Location $projectRoot
 try {
-    Write-Host "==> 1. 清理构建产物并运行 Maven 打包..."
+    Write-Host "==> 1. 清理构建产物并运行 Maven 打包 (v$appVersion)..."
     $inputDir = Join-Path $projectRoot "target\jpackage-input"
     if (Test-Path $inputDir) {
         Remove-Item -Recurse -Force $inputDir
@@ -34,7 +41,7 @@ try {
         throw "Maven 构建失败"
     }
 
-    $mainJar = Join-Path $projectRoot "target\ops-knowledge-sftp-1.0.0.jar"
+    $mainJar = Join-Path $projectRoot "target\$mainJarName"
     $distDir = Join-Path $projectRoot "target\dist"
     $stageDir = Join-Path $projectRoot "target\dist-stage"
     $finalAppDir = Join-Path $distDir "OpsKnowledgeSftp"
@@ -49,11 +56,11 @@ try {
     & "$JdkHome\bin\jpackage.exe" `
         --type app-image `
         --name "OpsKnowledgeSftp" `
-        --app-version "1.0.0" `
+        --app-version "$appVersion" `
         --vendor "OpsAssistant" `
         --description "SFTP 文件管理与个人升级知识库桌面应用" `
         --input $inputDir `
-        --main-jar "ops-knowledge-sftp-1.0.0.jar" `
+        --main-jar "$mainJarName" `
         --main-class "com.opsassistant.app.Launcher" `
         --dest $stageDir `
         --java-options "-Dfile.encoding=UTF-8" `
@@ -131,11 +138,11 @@ try {
         & "$JdkHome\bin\jpackage.exe" `
             --type exe `
             --name "ServerManage" `
-            --app-version "1.0.0" `
+            --app-version "$appVersion" `
             --vendor "OpsAssistant" `
             --description "Linux SSH/SFTP Manager, Live Terminal Monitor and AI Knowledge Base" `
             --input $inputDir `
-            --main-jar "ops-knowledge-sftp-1.0.0.jar" `
+            --main-jar "$mainJarName" `
             --main-class "com.opsassistant.app.Launcher" `
             --dest $installerDir `
             --java-options "-Dfile.encoding=UTF-8" `
@@ -152,7 +159,7 @@ try {
             throw "jpackage Windows 安装包构建失败"
         }
 
-        $installerExe = Join-Path $installerDir "ServerManage-1.0.0.exe"
+        $installerExe = Join-Path $installerDir "ServerManage-$appVersion.exe"
         $sizeMb = [math]::Round((Get-Item $installerExe).Length / 1MB, 2)
         $sha256 = (Get-FileHash -Path $installerExe -Algorithm SHA256).Hash
         Write-Host ""

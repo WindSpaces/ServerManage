@@ -9,6 +9,7 @@ import com.opsassistant.domain.knowledge.UpgradeTemplate;
 import com.opsassistant.infrastructure.document.DocumentParser;
 import com.opsassistant.infrastructure.document.ParsedDocument;
 import com.opsassistant.ui.component.EditorSubPanel;
+import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.MarkdownView;
 import com.opsassistant.ui.component.UiDialogs;
 import javafx.application.Platform;
@@ -174,6 +175,7 @@ public class KnowledgeBaseView extends VBox {
         statusFilterCombo.getItems().add(null);
         statusFilterCombo.getItems().addAll(KnowledgeStatus.values());
         statusFilterCombo.setPromptText("全部状态");
+        FrostedComboPopup.install(statusFilterCombo);
         statusFilterCombo.setCellFactory(cb -> new ListCell<>() {
             @Override
             protected void updateItem(KnowledgeStatus item, boolean empty) {
@@ -303,6 +305,7 @@ public class KnowledgeBaseView extends VBox {
         grid.add(versionField, 3, 1);
 
         grid.add(new Label("状态"), 0, 2);
+        FrostedComboPopup.install(statusCombo);
         grid.add(statusCombo, 1, 2);
         grid.add(new Label("来源"), 2, 2);
         grid.add(sourceLabel, 3, 2);
@@ -751,6 +754,7 @@ public class KnowledgeBaseView extends VBox {
         ComboBox<KnowledgeStatus> initStatusCombo = new ComboBox<>(
                 FXCollections.observableArrayList(KnowledgeStatus.DRAFT, KnowledgeStatus.VERIFIED));
         initStatusCombo.setValue(KnowledgeStatus.DRAFT);
+        FrostedComboPopup.install(initStatusCombo);
         initStatusCombo.setCellFactory(cb -> new ListCell<>() {
             @Override
             protected void updateItem(KnowledgeStatus item, boolean empty) {

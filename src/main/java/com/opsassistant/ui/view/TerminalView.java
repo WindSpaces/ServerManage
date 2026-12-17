@@ -8,6 +8,7 @@ import com.opsassistant.domain.server.ServerProfile;
 import com.opsassistant.infrastructure.sftp.SftpException;
 import com.opsassistant.infrastructure.sftp.SshShellSession;
 import com.opsassistant.ui.ThemeManager;
+import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.UiDialogs;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
@@ -165,6 +166,7 @@ public class TerminalView extends VBox {
         intervalCombo.getItems().addAll("2秒", "3秒", "5秒", "10秒");
         intervalCombo.setValue("3秒");
         intervalCombo.getStyleClass().add("metrics-combo");
+        FrostedComboPopup.install(intervalCombo);
         intervalCombo.setPrefWidth(74);
         intervalCombo.setMinWidth(Region.USE_PREF_SIZE);
         intervalCombo.setTooltip(new Tooltip("状态采集刷新频率"));
