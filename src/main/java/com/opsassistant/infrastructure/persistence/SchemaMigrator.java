@@ -6,9 +6,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -16,6 +14,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 
 public class SchemaMigrator {
     private static final Logger log = LoggerFactory.getLogger(SchemaMigrator.class);
@@ -24,45 +23,72 @@ public class SchemaMigrator {
 
     private static final List<Migration> MIGRATIONS = List.of(
             new Migration(1, "Initial schema", "/db/migration/V1__init.sql"),
-            new Migration(2, "Upload job history and recovery", "/db/migration/V2__upload_history.sql")
+            new Migration(2, "Upload job history and recovery", "/db/migration/V2__upload_history.sql"),
+            new Migration(3, "Recoverable overwrite publish plan", "/db/migration/V3__recoverable_publish_plan.sql")
     );
 
     private final DatabaseManager dbManager;
+    private final DatabaseBackupStrategy backupStrategy;
 
     public SchemaMigrator(DatabaseManager dbManager) {
-        this.dbManager = dbManager;
+        this(dbManager, DatabaseBackupStrategy.defaultSqliteStrategy());
+    }
+
+    public SchemaMigrator(DatabaseManager dbManager, DatabaseBackupStrategy backupStrategy) {
+        this.dbManager = Objects.requireNonNull(dbManager, "dbManager");
+        this.backupStrategy = Objects.requireNonNull(backupStrategy, "backupStrategy");
     }
 
     public void migrate() {
         try (Connection conn = dbManager.openConnection()) {
-            ensureVersionTable(conn);
-            int currentVersion = getCurrentVersion(conn);
+            int currentVersion = readCurrentVersionWithoutWriting(conn);
             List<Migration> pending = MIGRATIONS.stream()
                     .filter(m -> m.version() > currentVersion)
                     .toList();
-            if (!pending.isEmpty() && currentVersion > 0) {
-                backupDatabaseBeforeMigration(pending.get(pending.size() - 1).version());
+            if (pending.isEmpty()) {
+                return;
             }
+            if (currentVersion > 0) {
+                // Mandatory precondition: backup MUST succeed & pass integrity check before ANY DDL runs
+                int firstPendingVersion = pending.get(0).version();
+                backupDatabaseOrAbort(conn, currentVersion, firstPendingVersion);
+            }
+            ensureVersionTable(conn);
             for (Migration m : pending) {
                 applyMigration(conn, m);
             }
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (SQLException | IOException e) {
             throw new IllegalStateException("数据库迁移失败: " + e.getMessage(), e);
         }
     }
 
-    private void backupDatabaseBeforeMigration(int targetVersion) {
+    private void backupDatabaseOrAbort(Connection conn, int currentVersion, int nextVersion) {
         Path dbFile = dbManager.getDbFile();
-        if (dbFile == null || !Files.isRegularFile(dbFile)) {
-            return;
+        if (dbFile == null) {
+            throw new IllegalStateException("数据库迁移前备份失败：未配置数据库路径，已中止迁移，原数据库未做任何修改。");
         }
+        Path backupTarget = dbFile.resolveSibling(dbFile.getFileName() + ".pre-v" + nextVersion + ".bak");
         try {
-            Path backup = dbFile.resolveSibling(dbFile.getFileName() + ".pre-v" + targetVersion + ".bak");
-            Files.copy(dbFile, backup, StandardCopyOption.REPLACE_EXISTING);
-            log.info("Created pre-migration database backup: {}", backup.getFileName());
-        } catch (IOException e) {
-            log.warn("Could not create pre-migration DB backup before V{}: {}", targetVersion, e.getMessage());
+            Path verified = backupStrategy.createVerifiedBackup(conn, dbFile, backupTarget, currentVersion);
+            log.info("Created verified consistent pre-migration database backup: {}", verified.getFileName());
+        } catch (Exception e) {
+            throw new IllegalStateException(
+                    "数据库迁移前一致性备份失败，已中止迁移，原数据库未做任何修改（目标备份：" + backupTarget
+                            + "）：" + e.getMessage(), e);
         }
+    }
+
+    private int readCurrentVersionWithoutWriting(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                     "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'")) {
+            if (!rs.next()) {
+                return 0;
+            }
+        }
+        return getCurrentVersion(conn);
     }
 
     private void ensureVersionTable(Connection conn) throws SQLException {

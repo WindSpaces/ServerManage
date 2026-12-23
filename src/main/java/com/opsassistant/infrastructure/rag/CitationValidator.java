@@ -13,11 +13,20 @@ import java.util.regex.Pattern;
 
 /**
  * Deterministic, zero-AI code validator for [REF-n] citations inside model Markdown answers.
- * Strips fenced and inline code blocks before parsing so command examples containing "[REF-x]"
- * are never misidentified as real citations, and excludes trailing reference-list sections so
- * answers that only list sources at the bottom without citing them in the body fail validation.
+ * - Strips fenced and inline code blocks before extracting citations so "[REF-x]" inside code blocks
+ *   NEVER counts as a valid citation.
+ * - Excludes trailing reference-list sections so answers that only list sources at the bottom fail validation.
+ * - Classifies each key operational section as GROUNDED_OPERATION, EXPLICIT_GENERAL_ADVICE, or NON_OPERATIONAL;
+ *   any substantive operational section lacking valid citations without an explicit general-advice declaration
+ *   downgrades the whole answer to INCOMPLETE_CITATIONS.
  */
 public final class CitationValidator {
+    public enum SectionGroundingType {
+        GROUNDED_OPERATION,
+        EXPLICIT_GENERAL_ADVICE,
+        NON_OPERATIONAL
+    }
+
     private static final Pattern REF_PATTERN = Pattern.compile("\\[REF-(-?\\d+)\\]");
     private static final Pattern HEADING_PATTERN = Pattern.compile("^\\s{0,3}#{1,6}\\s+(.+?)\\s*#*$");
     private static final Pattern FENCE_OPEN_PATTERN = Pattern.compile("^\\s{0,3}(`{3,}|~{3,}).*$");
@@ -28,6 +37,10 @@ public final class CitationValidator {
 
     private static final List<String> OPERATIONAL_SECTION_KEYWORDS = List.of(
             "前置检查", "操作步骤", "升级步骤", "验证方式", "验证步骤", "风险", "回滚"
+    );
+
+    private static final Set<String> TRIVIAL_EMPTY_PROSE = Set.of(
+            "无", "暂无", "略", "不适用", "none", "n/a", "na"
     );
 
     private CitationValidator() {}
@@ -44,6 +57,7 @@ public final class CitationValidator {
         Set<Integer> validSet = new TreeSet<>();
         Set<Integer> invalidSet = new TreeSet<>();
         List<String> missingOpSections = new ArrayList<>();
+        List<String> explicitGeneralSections = new ArrayList<>();
 
         for (Section sec : bodySections) {
             String prose = stripInlineCode(sec.bodyWithoutFencedCode);
@@ -58,8 +72,15 @@ public final class CitationValidator {
                     invalidSet.add(refNum);
                 }
             }
-            if (isOperationalSection(sec.title) && hasSubstantiveProse(prose) && !sectionHasValidRef) {
-                missingOpSections.add(sec.title);
+
+            if (isOperationalSection(sec.title)) {
+                boolean substantive = hasSubstantiveContent(prose, sec.hadFencedCode);
+                SectionGroundingType grounding = classifyOperationalSection(substantive, prose, sectionHasValidRef);
+                if (grounding == SectionGroundingType.EXPLICIT_GENERAL_ADVICE) {
+                    explicitGeneralSections.add(sec.title);
+                } else if (grounding == SectionGroundingType.GROUNDED_OPERATION && !sectionHasValidRef) {
+                    missingOpSections.add(sec.title);
+                }
             }
         }
 
@@ -68,7 +89,7 @@ public final class CitationValidator {
         List<String> warnings = new ArrayList<>();
 
         if (!invalidList.isEmpty()) {
-            warnings.add("回答包含不存在或越界的引用编号：" + formatRefs(invalidList)
+            warnings.add("引用校验失败，存在不存在或越界的引用编号：" + formatRefs(invalidList)
                     + "（本次有效范围 [REF-1] ~ [REF-" + providedCitationCount + "]），不可标记为已验证知识，仅允许保存为草稿。");
             if (!missingOpSections.isEmpty()) {
                 warnings.add("以下关键操作章节缺少有效引用：" + String.join("、", missingOpSections) + "。");
@@ -78,21 +99,40 @@ public final class CitationValidator {
                     validList,
                     invalidList,
                     missingOpSections,
+                    explicitGeneralSections,
                     warnings);
         }
 
         if (validList.isEmpty()) {
-            warnings.add("回答正文未按知识库格式提供任何 [REF-n] 引用，不可标记为已验证知识，仅允许保存为草稿。");
+            warnings.add("正文未提供知识库引用（未检测到有效 [REF-n]），不可标记为已验证知识，仅允许保存为草稿。");
             return new CitationValidationResult(
                     CitationValidationStatus.NO_CITATIONS,
                     validList,
                     invalidList,
                     missingOpSections,
+                    explicitGeneralSections,
                     warnings);
         }
 
         if (!missingOpSections.isEmpty()) {
-            warnings.add("提醒：以下关键操作章节未标注引用来源，请重点核对：" + String.join("、", missingOpSections) + "。");
+            warnings.add("引用不完整，以下关键操作章节缺少有效来源引用：" + String.join("、", missingOpSections)
+                    + "。不可标记为已验证依据，仅允许保存为草稿。");
+            if (!explicitGeneralSections.isEmpty()) {
+                warnings.add("提示：以下章节明确标注为通用建议（未经本机知识库验证）："
+                        + String.join("、", explicitGeneralSections) + "。");
+            }
+            return new CitationValidationResult(
+                    CitationValidationStatus.INCOMPLETE_CITATIONS,
+                    validList,
+                    invalidList,
+                    missingOpSections,
+                    explicitGeneralSections,
+                    warnings);
+        }
+
+        if (!explicitGeneralSections.isEmpty()) {
+            warnings.add("提醒：以下章节明确标注为通用建议（未经本机知识库验证），执行前请人工核对："
+                    + String.join("、", explicitGeneralSections) + "。");
         }
 
         return new CitationValidationResult(
@@ -100,16 +140,46 @@ public final class CitationValidator {
                 validList,
                 invalidList,
                 missingOpSections,
+                explicitGeneralSections,
                 warnings);
     }
 
-    private record Section(String title, String bodyWithoutFencedCode) {}
+    public static SectionGroundingType classifyOperationalSection(boolean substantive,
+                                                                  String proseWithoutCode,
+                                                                  boolean hasValidRef) {
+        if (!substantive) {
+            return SectionGroundingType.NON_OPERATIONAL;
+        }
+        if (hasValidRef) {
+            return SectionGroundingType.GROUNDED_OPERATION;
+        }
+        if (isExplicitGeneralAdvice(proseWithoutCode)) {
+            return SectionGroundingType.EXPLICIT_GENERAL_ADVICE;
+        }
+        return SectionGroundingType.GROUNDED_OPERATION;
+    }
+
+    static boolean isExplicitGeneralAdvice(String prose) {
+        if (prose == null || prose.isBlank()) {
+            return false;
+        }
+        boolean mentionsGeneral = prose.contains("通用建议") || prose.contains("一般建议") || prose.contains("通用回滚建议");
+        boolean mentionsUnverified = prose.contains("未经本机知识库验证")
+                || prose.contains("未经知识库验证")
+                || prose.contains("未在本机知识库")
+                || prose.contains("非本机知识库")
+                || prose.contains("不来自本机知识库");
+        return mentionsGeneral && mentionsUnverified;
+    }
+
+    private record Section(String title, String bodyWithoutFencedCode, boolean hadFencedCode) {}
 
     private static List<Section> parseBodySectionsExcludingReferences(String markdown) {
         List<Section> sections = new ArrayList<>();
         String currentTitle = "";
         boolean inReferenceSection = false;
         StringBuilder currentBody = new StringBuilder();
+        boolean currentHadFencedCode = false;
 
         boolean inFence = false;
         char fenceChar = 0;
@@ -130,17 +200,21 @@ public final class CitationValidator {
                 inFence = true;
                 fenceChar = marker.charAt(0);
                 fenceLen = marker.length();
+                if (!inReferenceSection) {
+                    currentHadFencedCode = true;
+                }
                 continue;
             }
 
             Matcher headingMatcher = HEADING_PATTERN.matcher(line);
             if (headingMatcher.matches()) {
-                if (!inReferenceSection && (!currentTitle.isEmpty() || !currentBody.isEmpty())) {
-                    sections.add(new Section(currentTitle, currentBody.toString()));
+                if (!inReferenceSection && (!currentTitle.isEmpty() || !currentBody.isEmpty() || currentHadFencedCode)) {
+                    sections.add(new Section(currentTitle, currentBody.toString(), currentHadFencedCode));
                 }
                 currentTitle = headingMatcher.group(1).trim();
                 inReferenceSection = isReferenceSummarySection(currentTitle);
                 currentBody = new StringBuilder();
+                currentHadFencedCode = false;
                 continue;
             }
 
@@ -149,8 +223,8 @@ public final class CitationValidator {
             }
         }
 
-        if (!inReferenceSection && (!currentTitle.isEmpty() || !currentBody.isEmpty())) {
-            sections.add(new Section(currentTitle, currentBody.toString()));
+        if (!inReferenceSection && (!currentTitle.isEmpty() || !currentBody.isEmpty() || currentHadFencedCode)) {
+            sections.add(new Section(currentTitle, currentBody.toString(), currentHadFencedCode));
         }
         return sections;
     }
@@ -188,7 +262,6 @@ public final class CitationValidator {
                     i = closePos + tickCount;
                     continue;
                 }
-                // Unmatched backticks: keep literal
                 out.append(text, i, i + tickCount);
                 i += tickCount;
             } else {
@@ -240,10 +313,19 @@ public final class CitationValidator {
         return false;
     }
 
-    private static boolean hasSubstantiveProse(String prose) {
+    private static boolean hasSubstantiveContent(String prose, boolean hadFencedCode) {
+        if (hadFencedCode) {
+            return true;
+        }
         if (prose == null) return false;
-        String stripped = prose.replaceAll("[\\s\\-*•>|_#`]+", "");
-        return stripped.length() >= 8;
+        String stripped = prose.replaceAll("[\\s\\-*•>|_#`。，、,.；;:：()（）\\[\\]]+", "");
+        if (stripped.isEmpty()) {
+            return false;
+        }
+        if (TRIVIAL_EMPTY_PROSE.contains(stripped.toLowerCase(Locale.ROOT))) {
+            return false;
+        }
+        return stripped.length() >= 4;
     }
 
     private static int parseRefNumberSafe(String digits) {

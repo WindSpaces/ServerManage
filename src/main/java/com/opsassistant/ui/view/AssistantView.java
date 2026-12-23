@@ -59,7 +59,8 @@ import java.util.function.Consumer;
 public class AssistantView extends VBox {
     @FunctionalInterface
     public interface SaveManualCallback {
-        void accept(String question, String answerMarkdown, String validationMetadataNote, boolean requireDraftOnly);
+        void accept(String question, String answerMarkdown, String validationMetadataNote,
+                    boolean requireDraftOnly, int providedCitationCount);
     }
 
     private final AppContext ctx;
@@ -254,10 +255,12 @@ public class AssistantView extends VBox {
             if (lastAnswer != null) {
                 String validationNote = lastAnswer.citationValidation().toMetadataNote();
                 boolean requireDraftOnly = !lastAnswer.canSaveAsVerified();
-                onSaveAsManual.accept(lastAnswer.question(), lastAnswer.answerMarkdown(), validationNote, requireDraftOnly);
+                int citationCount = lastAnswer.citations() == null ? 0 : lastAnswer.citations().size();
+                onSaveAsManual.accept(lastAnswer.question(), lastAnswer.answerMarkdown(),
+                        validationNote, requireDraftOnly, citationCount);
             } else if (lastStandaloneMarkdown != null) {
                 onSaveAsManual.accept(lastStandaloneQuestion, lastStandaloneMarkdown,
-                        "[来源：目录扫描/独立整理，默认保存为草稿]", true);
+                        "[来源：目录扫描/独立整理，默认保存为草稿]", true, 0);
             }
         });
 
@@ -480,9 +483,20 @@ public class AssistantView extends VBox {
                 HBox citeWarn = new HBox(8);
                 citeWarn.getStyleClass().add("banner-warning");
                 citeWarn.setAlignment(Pos.CENTER_LEFT);
-                Label cb = new Label("未按知识库格式提供引用");
+                Label cb = new Label("正文未提供知识库引用");
                 cb.getStyleClass().addAll("badge", "badge-warning");
                 Label cm = new Label(String.join(" ", val.warnings()));
+                cm.setWrapText(true);
+                citeWarn.getChildren().addAll(cb, cm);
+                modeBannerBox.getChildren().add(citeWarn);
+            } else if (val.status() == CitationValidationStatus.INCOMPLETE_CITATIONS) {
+                HBox citeWarn = new HBox(8);
+                citeWarn.getStyleClass().add("banner-warning");
+                citeWarn.setAlignment(Pos.CENTER_LEFT);
+                Label cb = new Label("引用不完整（非已验证依据）");
+                cb.getStyleClass().addAll("badge", "badge-warning");
+                Label cm = new Label("缺失引用的关键章节：" + String.join("、", val.missingReferenceSections())
+                        + "。不可标为已验证依据，仅允许保存为草稿。");
                 cm.setWrapText(true);
                 citeWarn.getChildren().addAll(cb, cm);
                 modeBannerBox.getChildren().add(citeWarn);
@@ -498,6 +512,10 @@ public class AssistantView extends VBox {
                         ? "本机已验证知识 · 混合检索"
                         : "本机已验证知识 · 关键词检索");
                 badge.getStyleClass().addAll("badge", ans.searchMode() == RagSearchMode.HYBRID ? "badge-connected" : "badge-verified");
+            } else if (val.status() == CitationValidationStatus.INCOMPLETE_CITATIONS) {
+                statusBox.getStyleClass().add("banner-warning");
+                badge = new Label("引用不完整（非已验证依据）");
+                badge.getStyleClass().addAll("badge", "badge-warning");
             } else if (ans.includesDraftKnowledge()) {
                 statusBox.getStyleClass().add("banner-warning");
                 badge = new Label("未验证草稿参考（非已验证依据）");
@@ -514,14 +532,15 @@ public class AssistantView extends VBox {
             statusBox.getChildren().addAll(badge, msg);
             modeBannerBox.getChildren().add(statusBox);
 
-            // 4. Optional reminder if operational sections lacked citations despite VALID status
-            if (val.isValid() && !val.missingReferenceSections().isEmpty()) {
+            // 4. Optional reminder when explicit general-advice sections exist alongside VALID citations
+            if (val.isValid() && !val.explicitGeneralAdviceSections().isEmpty()) {
                 HBox secHint = new HBox(8);
                 secHint.getStyleClass().add("banner-warning");
                 secHint.setAlignment(Pos.CENTER_LEFT);
-                Label sb = new Label("引用覆盖提示");
+                Label sb = new Label("含显式通用建议");
                 sb.getStyleClass().addAll("badge", "badge-warning");
-                Label sm = new Label("以下关键操作章节未标注引用来源，请重点核对：" + String.join("、", val.missingReferenceSections()));
+                Label sm = new Label("以下章节为显式标注的通用建议（未经本机知识库验证），请重点核对："
+                        + String.join("、", val.explicitGeneralAdviceSections()));
                 sm.setWrapText(true);
                 secHint.getChildren().addAll(sb, sm);
                 modeBannerBox.getChildren().add(secHint);
@@ -950,7 +969,7 @@ public class AssistantView extends VBox {
                     : "来自 Gemini 网页对话的升级记录";
         }
         if (onSaveAsManual != null) {
-            onSaveAsManual.accept(q, text, "[来源：剪贴板保存，默认保存为草稿]", true);
+            onSaveAsManual.accept(q, text, "[来源：剪贴板保存，默认保存为草稿]", true, 0);
         }
     }
 

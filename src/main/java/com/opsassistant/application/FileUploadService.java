@@ -4,12 +4,18 @@ import com.opsassistant.domain.server.ServerProfile;
 import com.opsassistant.domain.transfer.ConflictAction;
 import com.opsassistant.domain.transfer.ConflictDecision;
 import com.opsassistant.domain.transfer.DirectoryUploadPlan;
+import com.opsassistant.domain.transfer.HistoryPurgeResult;
 import com.opsassistant.domain.transfer.OriginalFileSafety;
+import com.opsassistant.domain.transfer.PublishPhase;
+import com.opsassistant.domain.transfer.PublishPlanCheckpoint;
+import com.opsassistant.domain.transfer.PublishRecoveryInspection;
+import com.opsassistant.domain.transfer.ResumeMode;
 import com.opsassistant.domain.transfer.SafeUploadOptions;
 import com.opsassistant.domain.transfer.SafeUploadResult;
 import com.opsassistant.domain.transfer.UploadJobRecord;
 import com.opsassistant.domain.transfer.UploadStatus;
 import com.opsassistant.domain.transfer.UploadTask;
+import com.opsassistant.domain.transfer.UploadVerificationMethod;
 import com.opsassistant.infrastructure.persistence.AppSettingRepository;
 import com.opsassistant.infrastructure.persistence.UploadJobRepository;
 import com.opsassistant.infrastructure.sftp.DirectoryExclusionMatcher;
@@ -86,6 +92,14 @@ public class FileUploadService {
     private volatile UploadTask currentRunningTask;
     private volatile Future<?> currentFuture;
     private volatile BiFunction<UploadTask, String, ConflictDecision> conflictResolver;
+    private volatile Consumer<PublishPlanCheckpoint> prePublishPersistHook;
+
+    /**
+     * Test/diagnostic hook invoked immediately before persisting a publish plan checkpoint.
+     */
+    public void setPrePublishPersistHook(Consumer<PublishPlanCheckpoint> hook) {
+        this.prePublishPersistHook = hook;
+    }
 
     public FileUploadService(ServerConnectionService connectionService) {
         this(connectionService, null, null);
@@ -347,11 +361,16 @@ public class FileUploadService {
         }
     }
 
-    // ---------- P2-3: History, Re-Upload, Orphan Temp Cleanup & Controlled Resume ----------
+    // ---------- P2-3 & R2: History, Recovery, Server-Bound Re-Upload & Controlled Resume ----------
 
     public List<UploadJobRecord> listUploadHistory(int limit) {
         if (uploadJobRepository == null) return List.of();
         return uploadJobRepository.findRecent(limit);
+    }
+
+    public List<UploadJobRecord> listUnresolvedRecoveryJobs() {
+        if (uploadJobRepository == null) return List.of();
+        return uploadJobRepository.findUnresolvedRecoveryJobs();
     }
 
     public List<UploadJobRecord> listUnresolvedInterruptedTempJobs() {
@@ -360,30 +379,180 @@ public class FileUploadService {
     }
 
     public int purgeExpiredHistory() {
-        if (uploadJobRepository == null) return 0;
+        return purgeExpiredHistoryWithReport().deletedCount();
+    }
+
+    public HistoryPurgeResult purgeExpiredHistoryWithReport() {
+        if (uploadJobRepository == null) return new HistoryPurgeResult(0, 0);
         Instant cutoff = Instant.now().minus(Duration.ofDays(getUploadHistoryRetentionDays()));
-        int deleted = uploadJobRepository.deleteOlderThan(cutoff);
-        if (deleted > 0) {
+        HistoryPurgeResult result = uploadJobRepository.deleteOlderThanWithReport(cutoff);
+        if (result.deletedCount() > 0) {
             notifyHistoryListeners();
         }
-        return deleted;
+        return result;
+    }
+
+    public UploadVerificationMethod probeServerSha256Capability() {
+        if (!connectionService.isConnected()) {
+            return UploadVerificationMethod.SIZE_ONLY;
+        }
+        return connectionService.getActiveGateway().probeSha256Capability(isAllowReadOnlyHashCommand());
+    }
+
+    public boolean isSafeResumeAvailable() {
+        return connectionService.isConnected()
+                && isVerifySha256Enabled()
+                && probeServerSha256Capability() != UploadVerificationMethod.SIZE_ONLY;
+    }
+
+    /**
+     * Inspects live remote state for an upload job whose publish phase was interrupted (R2-REQ-001).
+     */
+    public PublishRecoveryInspection inspectPublishRecovery(UploadJobRecord record) {
+        if (record == null) {
+            throw new IllegalArgumentException("历史记录不能为空。");
+        }
+        requireConnectedSameServer(record, "核查发布恢复状态");
+        SftpGateway gw = connectionService.getActiveGateway();
+        String targetPath = record.targetFullPath();
+        String backupPath = record.backupRemotePath();
+        String tempPath = record.tempRemotePath();
+
+        long targetSize = targetPath != null && !targetPath.isBlank() ? gw.getRemoteFileSizeIfExists(targetPath) : -1L;
+        long backupSize = backupPath != null && !backupPath.isBlank() ? gw.getRemoteFileSizeIfExists(backupPath) : -1L;
+        long tempSize = tempPath != null && !tempPath.isBlank() ? gw.getRemoteFileSizeIfExists(tempPath) : -1L;
+
+        boolean targetExists = targetSize >= 0;
+        boolean backupExists = backupSize >= 0;
+        boolean tempExists = tempSize >= 0;
+
+        PublishRecoveryInspection.Scenario scenario;
+        String diag;
+        String recommended;
+        if (targetExists && backupExists) {
+            scenario = PublishRecoveryInspection.Scenario.TARGET_EXISTS_AND_BACKUP_EXISTS;
+            diag = "远程正式文件存在（" + targetSize + " B），且旧文件备份存在（" + backupSize + " B）。";
+            recommended = "可核对正式文件内容后“确认已完成”，或选择“从备份恢复旧文件”。";
+        } else if (!targetExists && backupExists) {
+            scenario = PublishRecoveryInspection.Scenario.TARGET_MISSING_AND_BACKUP_EXISTS;
+            diag = "远程正式文件缺失，但完整旧文件备份仍存在（" + backupSize + " B）"
+                    + (tempExists ? "，同时检测到上传临时文件（" + tempSize + " B）。" : "。");
+            recommended = "默认建议立即“从备份恢复旧文件”；仅在确认需要时才选择“继续发布新文件”。";
+        } else if (!targetExists && !backupExists) {
+            scenario = PublishRecoveryInspection.Scenario.TARGET_MISSING_AND_BACKUP_MISSING;
+            diag = "远程正式文件与旧文件备份均不存在（"
+                    + (tempExists ? "仅检测到临时文件 " + tempPath + "，" + tempSize + " B" : "临时文件亦不存在")
+                    + "）。程序无法猜测发布成功，请人工登录服务器核查。";
+            recommended = "请人工登录服务器核查目录状态，勿盲目假定发布成功。";
+        } else if (targetExists && !backupExists && tempExists) {
+            scenario = PublishRecoveryInspection.Scenario.TARGET_EXISTS_BACKUP_MISSING_TEMP_EXISTS;
+            diag = "远程正式文件存在（" + targetSize + " B），旧文件备份不存在，但仍存在未清理的临时文件（" + tempSize + " B）。";
+            recommended = "存在状态冲突，程序不会自动删除任何可用文件；请在确认正式文件完好后手动清理临时文件。";
+        } else {
+            scenario = PublishRecoveryInspection.Scenario.ALREADY_CLEAN;
+            diag = "远程正式文件已存在（" + targetSize + " B），且无残留备份或临时文件。";
+            recommended = "可标记恢复已结束。";
+        }
+        return new PublishRecoveryInspection(
+                record, scenario, targetExists, targetSize, backupExists, backupSize, tempExists, tempSize,
+                diag, recommended);
+    }
+
+    /**
+     * Restores the remote original file from the persisted managed backup path after explicit user confirmation.
+     */
+    public void recoverRestoreBackup(UploadJobRecord record, boolean overwriteExistingTarget) {
+        if (record == null || record.backupRemotePath() == null || record.backupRemotePath().isBlank()) {
+            throw new IllegalArgumentException("该记录不包含可恢复的备份路径。");
+        }
+        requireConnectedSameServer(record, "从备份恢复旧文件");
+        SftpGateway gw = connectionService.getActiveGateway();
+        gw.restoreFromManagedBackup(record.backupRemotePath(), record.targetFullPath(), overwriteExistingTarget);
+        boolean tempCleaned = true;
+        if (record.tempRemotePath() != null && !record.tempRemotePath().isBlank()
+                && RemoteTempBackupNaming.isUploadTempFileName(record.tempRemotePath())) {
+            try {
+                if (gw.exists(record.tempRemotePath())) {
+                    gw.deleteManagedTempFile(record.tempRemotePath());
+                }
+            } catch (Exception e) {
+                tempCleaned = false;
+                log.warn("Backup restored for {}, but temp cleanup failed: {}", record.targetFullPath(), e.getMessage());
+            }
+        }
+        if (uploadJobRepository != null) {
+            uploadJobRepository.markRecoveryResolved(
+                    record.id(), "FAILED", PublishPhase.NONE,
+                    "已人工从备份恢复旧文件：" + record.targetFullPath(),
+                    tempCleaned, true);
+            notifyHistoryListeners();
+        }
+    }
+
+    /**
+     * Continues publishing an interrupted overwrite from its verified .part temp file after explicit user confirmation.
+     */
+    public SafeUploadResult recoverContinuePublish(UploadJobRecord record) {
+        if (record == null || record.tempRemotePath() == null || record.tempRemotePath().isBlank()) {
+            throw new IllegalArgumentException("该记录缺少待发布的远程临时文件。");
+        }
+        requireConnectedSameServer(record, "继续发布新文件");
+        SftpGateway gw = connectionService.getActiveGateway();
+        SafeUploadResult result = gw.continuePublishFromVerifiedTemp(
+                Path.of(record.localPath()),
+                record.tempRemotePath(),
+                record.targetFullPath(),
+                record.backupRemotePath(),
+                isVerifySha256Enabled(),
+                isAllowReadOnlyHashCommand());
+        if (uploadJobRepository != null) {
+            uploadJobRepository.markRecoveryResolved(
+                    record.id(), "COMPLETED", PublishPhase.COMPLETED,
+                    "已人工确认并继续发布新文件（" + result.toUserSummary() + "）",
+                    true, false);
+            notifyHistoryListeners();
+        }
+        return result;
+    }
+
+    /**
+     * Marks recovery complete after user verified the existing target file is valid. Never auto-deletes backup.
+     */
+    public void recoverConfirmTargetComplete(UploadJobRecord record, boolean cleanupTempIfExists) {
+        if (record == null) {
+            throw new IllegalArgumentException("历史记录不能为空。");
+        }
+        requireConnectedSameServer(record, "确认正式文件并结束恢复");
+        SftpGateway gw = connectionService.getActiveGateway();
+        if (!gw.exists(record.targetFullPath())) {
+            throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
+                    "远程正式文件目前不存在，不能标记为已完成，请先从备份恢复旧文件：" + record.targetFullPath(),
+                    "Target missing on confirm complete");
+        }
+        boolean clearedTemp = false;
+        if (cleanupTempIfExists && record.tempRemotePath() != null && !record.tempRemotePath().isBlank()
+                && RemoteTempBackupNaming.isUploadTempFileName(record.tempRemotePath())) {
+            if (gw.exists(record.tempRemotePath())) {
+                gw.deleteManagedTempFile(record.tempRemotePath());
+            }
+            clearedTemp = true;
+        } else if (record.tempRemotePath() == null || record.tempRemotePath().isBlank()) {
+            clearedTemp = true;
+        }
+        if (uploadJobRepository != null) {
+            uploadJobRepository.markRecoveryResolved(
+                    record.id(), "COMPLETED", PublishPhase.COMPLETED,
+                    "已人工核对正式文件有效并结束恢复",
+                    clearedTemp, false);
+            notifyHistoryListeners();
+        }
     }
 
     public void cleanupInterruptedTempJob(UploadJobRecord record) {
         if (record == null || record.tempRemotePath() == null || record.tempRemotePath().isBlank()) {
             return;
         }
-        if (!connectionService.isConnected()) {
-            throw new SftpException(SftpException.ErrorKind.NOT_CONNECTED,
-                    "请先连接到对应服务器后再清理遗留临时文件。", "Not connected");
-        }
-        ServerProfile active = connectionService.getActiveServer();
-        if (record.serverId() != null && active != null && !record.serverId().equals(active.getId())) {
-            throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
-                    "当前连接的服务器 [" + active.getName() + "] 与历史记录服务器 [" + record.serverNameSnapshot()
-                            + "] 不一致，请先切换连接后再清理。",
-                    "Server mismatch on temp cleanup");
-        }
+        requireConnectedSameServer(record, "清理遗留临时文件");
         SftpGateway gw = connectionService.getActiveGateway();
         if (gw.exists(record.tempRemotePath())) {
             gw.deleteManagedTempFile(record.tempRemotePath());
@@ -395,7 +564,8 @@ public class FileUploadService {
     }
 
     /**
-     * Re-uploads from a history record. Always requires an active connection and re-runs full conflict checks.
+     * Re-uploads from a history record strictly to the SAME server (R2-REQ-002).
+     * Rejects mismatched or missing server_id by default so files are never sent to the wrong server.
      */
     public UploadTask reuploadFromHistory(UploadJobRecord record) {
         if (record == null) {
@@ -404,6 +574,22 @@ public class FileUploadService {
         if (!connectionService.isConnected()) {
             throw new SftpException(SftpException.ErrorKind.NOT_CONNECTED,
                     "从历史再次上传前，请先连接目标服务器。", "Not connected");
+        }
+        ServerProfile active = connectionService.getActiveServer();
+        String histSrvName = (record.serverNameSnapshot() == null || record.serverNameSnapshot().isBlank())
+                ? "未知服务器" : record.serverNameSnapshot();
+        String currSrvName = active == null ? "当前服务器" : active.getName();
+        if (record.serverId() == null || record.serverId().isBlank()) {
+            throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
+                    "此历史记录缺少原始服务器标识（" + histSrvName + "），无法可靠匹配当前服务器 " + currSrvName
+                            + "。\n如需上传到当前服务器，请使用“上传到当前服务器”并再次确认目标路径。",
+                    "Missing server_id in history record");
+        }
+        if (active == null || !record.serverId().equals(active.getId())) {
+            throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
+                    "此记录来自服务器 " + histSrvName + "。\n当前连接服务器为 " + currSrvName
+                            + "。\n如需跨服务器上传，请使用“上传到当前服务器”并再次确认目标路径。",
+                    "Server mismatch on reuploadFromHistory");
         }
         Path localFile = Path.of(record.localPath());
         if (!Files.exists(localFile) || !Files.isRegularFile(localFile)) {
@@ -419,22 +605,64 @@ public class FileUploadService {
     }
 
     /**
-     * Controlled resume from an interrupted history job's own .part temporary file.
-     * Verifies server ID, remote path, local size, and local mtime; falls back to fresh upload if source changed.
+     * Explicit cross-server upload of a history entry's local file to the currently connected server (R2-REQ-002).
+     * Creates a new task bound to the current server, always re-runs full conflict checks,
+     * and NEVER mutates the original history record's server metadata.
      */
-    public UploadTask resumeFromHistory(UploadJobRecord record) {
+    public UploadTask uploadHistoryFileToCurrentServer(UploadJobRecord record,
+                                                       String targetRemoteDir,
+                                                       String targetFileName) {
         if (record == null) {
             throw new IllegalArgumentException("历史记录不能为空。");
         }
         if (!connectionService.isConnected()) {
             throw new SftpException(SftpException.ErrorKind.NOT_CONNECTED,
-                    "续传前请先连接目标服务器。", "Not connected");
+                    "上传前请先连接目标服务器。", "Not connected");
         }
-        ServerProfile active = connectionService.getActiveServer();
-        if (record.serverId() != null && active != null && !record.serverId().equals(active.getId())) {
-            throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
-                    "当前连接服务器与中断任务所属服务器不一致，禁止跨服务器续传。", "Server mismatch");
+        Path localFile = Path.of(record.localPath());
+        if (!Files.exists(localFile) || !Files.isRegularFile(localFile)) {
+            throw new SftpException(SftpException.ErrorKind.LOCAL_FILE_ERROR,
+                    "本地文件已不存在：" + record.localPath(), "Missing local file");
         }
+        String effectiveDir = (targetRemoteDir == null || targetRemoteDir.isBlank())
+                ? record.remoteDirectory() : targetRemoteDir.trim();
+        String effectiveName = (targetFileName == null || targetFileName.isBlank())
+                ? record.finalName() : targetFileName.trim();
+        UploadTask task = createTaskWithMetadata(localFile, effectiveDir, null, effectiveName);
+        tasks.add(task);
+        persistTaskRecord(task);
+        notifyListeners(task);
+        submitTask(task);
+        return task;
+    }
+
+    /**
+     * Safe resume entry point (requires SHA-256 verification enabled and supported).
+     */
+    public UploadTask resumeFromHistory(UploadJobRecord record) {
+        return resumeFromHistory(record, ResumeMode.SHA256_VERIFIED);
+    }
+
+    /**
+     * Controlled resume from an interrupted history job's own .part temporary file with explicit ResumeMode (R2-REQ-003).
+     * - SHA256_VERIFIED: requires SHA-256 enabled and enforced strictly before publish.
+     * - SIZE_ONLY: explicit degraded resume after user acknowledged risk; never labeled safe resume.
+     */
+    public UploadTask resumeFromHistory(UploadJobRecord record, ResumeMode mode) {
+        if (record == null) {
+            throw new IllegalArgumentException("历史记录不能为空。");
+        }
+        if (mode == null) {
+            throw new IllegalArgumentException("必须明确指定续传校验模式。");
+        }
+        requireConnectedSameServer(record, "断点续传");
+
+        if (mode == ResumeMode.SHA256_VERIFIED && !isVerifySha256Enabled()) {
+            throw new SftpException(SftpException.ErrorKind.VERIFICATION_FAILED,
+                    "未启用 SHA-256 内容校验，安全续传已禁用。请先在“设置”开启 SHA-256 校验，或显式选择“仅按大小续传”。",
+                    "SHA-256 verification is disabled");
+        }
+
         Path localFile = Path.of(record.localPath());
         if (!Files.exists(localFile) || !Files.isRegularFile(localFile)) {
             throw new SftpException(SftpException.ErrorKind.LOCAL_FILE_ERROR,
@@ -442,26 +670,37 @@ public class FileUploadService {
         }
 
         UploadTask task = createTaskWithMetadata(localFile, record.remoteDirectory(), null, record.finalName());
+        task.setResumeMode(mode);
+
         boolean canResumeTemp = false;
         String candidateTemp = record.tempRemotePath();
-        if (candidateTemp != null && RemoteTempBackupNaming.isUploadTempFileName(candidateTemp)) {
+        String expectedParent = RemoteTempBackupNaming.parentRemoteDir(record.targetFullPath());
+        if (candidateTemp != null
+                && RemoteTempBackupNaming.isUploadTempFileName(candidateTemp)
+                && expectedParent.equals(RemoteTempBackupNaming.parentRemoteDir(candidateTemp))) {
             try {
                 long currSize = Files.size(localFile);
                 long currMtime = Files.getLastModifiedTime(localFile).toMillis();
-                if (currSize == record.totalBytes() && currMtime == record.localLastModifiedMs()) {
+                SftpGateway gw = connectionService.getActiveGateway();
+                long remotePartialSize = gw.getRemoteFileSizeIfExists(candidateTemp);
+                if (currSize == record.totalBytes() && currMtime == record.localLastModifiedMs()
+                        && remotePartialSize > 0 && remotePartialSize < currSize) {
                     canResumeTemp = true;
                 } else {
-                    // Source file changed -> must clean old temp (best effort) and upload from scratch
+                    // Source file changed or partial temp invalid -> clean stale temp and upload from scratch
                     try {
-                        SftpGateway gw = connectionService.getActiveGateway();
-                        if (gw.exists(candidateTemp)) {
+                        if (remotePartialSize >= 0) {
                             gw.deleteManagedTempFile(candidateTemp);
                         }
                     } catch (Exception ignored) {}
+                    String changeReason = (currSize != record.totalBytes() || currMtime != record.localLastModifiedMs())
+                            ? "源文件已变更，已放弃旧临时文件并从头重新上传"
+                            : "远程临时文件不存在或大小异常，已从头重新上传";
                     if (uploadJobRepository != null) {
-                        uploadJobRepository.clearTempRemotePath(record.id(), "源文件已变更，已放弃旧临时文件并重新上传");
+                        uploadJobRepository.clearTempRemotePath(record.id(), changeReason);
+                        notifyHistoryListeners();
                     }
-                    task.setResultSummary("检测到源文件已变化，已自动从头上传");
+                    task.setResultSummary(changeReason);
                 }
             } catch (IOException ignored) {}
         }
@@ -475,6 +714,22 @@ public class FileUploadService {
         notifyListeners(task);
         submitTask(task);
         return task;
+    }
+
+    private void requireConnectedSameServer(UploadJobRecord record, String actionName) {
+        if (!connectionService.isConnected()) {
+            throw new SftpException(SftpException.ErrorKind.NOT_CONNECTED,
+                    "执行“" + actionName + "”前请先连接目标服务器。", "Not connected");
+        }
+        ServerProfile active = connectionService.getActiveServer();
+        if (record.serverId() == null || record.serverId().isBlank()
+                || active == null || !record.serverId().equals(active.getId())) {
+            String histName = record.serverNameSnapshot() == null ? "未知服务器" : record.serverNameSnapshot();
+            String currName = active == null ? "未连接" : active.getName();
+            throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
+                    "当前连接服务器 [" + currName + "] 与历史任务所属服务器 [" + histName + "] 不一致，禁止执行“" + actionName + "”。",
+                    "Server mismatch for " + actionName);
+        }
     }
 
     // ---------- Queue Control ----------
@@ -537,7 +792,10 @@ public class FileUploadService {
 
     public List<String> cleanupExpiredBackups(String remoteDir, Instant now) {
         SftpGateway gateway = connectionService.getActiveGateway();
-        return gateway.cleanupExpiredBackups(remoteDir, getBackupRetentionDays(), now);
+        Set<String> protectedBackups = uploadJobRepository != null
+                ? uploadJobRepository.findProtectedBackupPaths()
+                : Set.of();
+        return gateway.cleanupExpiredBackups(remoteDir, getBackupRetentionDays(), now, protectedBackups);
     }
 
     public void shutdown() {
@@ -689,17 +947,32 @@ public class FileUploadService {
             persistTaskRecord(task);
             notifyListeners(task);
 
+            boolean verifySha256ForTask;
+            boolean requireSha256Strict;
+            if (task.getResumeMode() == ResumeMode.SHA256_VERIFIED) {
+                verifySha256ForTask = true;
+                requireSha256Strict = true;
+            } else if (task.getResumeMode() == ResumeMode.SIZE_ONLY) {
+                verifySha256ForTask = false;
+                requireSha256Strict = false;
+            } else {
+                verifySha256ForTask = isVerifySha256Enabled();
+                requireSha256Strict = false;
+            }
+
             SafeUploadOptions options = new SafeUploadOptions(
                     overwriteApproved,
                     retainBackup,
                     getBackupRetentionDays(),
-                    isVerifySha256Enabled(),
+                    verifySha256ForTask,
                     isAllowReadOnlyHashCommand(),
+                    requireSha256Strict,
                     task.getResumeCandidateTempPath(),
                     tempPath -> {
                         task.setTempRemotePath(tempPath);
                         persistTaskRecord(task);
                     },
+                    checkpoint -> persistPublishCheckpointStrict(task, checkpoint),
                     () -> {
                         task.setStatus(UploadStatus.VERIFYING);
                         task.setTransferredBytes(task.getTotalBytes());
@@ -767,8 +1040,10 @@ public class FileUploadService {
             persistTaskRecord(task);
             notifyListeners(task);
         } catch (SftpException e) {
-            if (e.getKind() == SftpException.ErrorKind.VERIFICATION_FAILED
-                    || e.getKind() == SftpException.ErrorKind.CONFLICT) {
+            if (!task.isRecoveryRequired()
+                    && (e.getKind() == SftpException.ErrorKind.VERIFICATION_FAILED
+                    || e.getKind() == SftpException.ErrorKind.CONFLICT
+                    || e.getKind() == SftpException.ErrorKind.LOCAL_FILE_ERROR)) {
                 task.setTempRemotePath(null); // Already removed before throwing
             }
             OriginalFileSafety safety = inferSafetyFromMessage(e.getUserMessage(), targetExistedBeforeUpload);
@@ -821,6 +1096,25 @@ public class FileUploadService {
         persistTaskRecord(task);
         notifyListeners(task);
         log.warn("Upload failed: {}", reason);
+    }
+
+    private void persistPublishCheckpointStrict(UploadTask task, PublishPlanCheckpoint checkpoint) {
+        if (checkpoint == null) return;
+        Consumer<PublishPlanCheckpoint> hook = this.prePublishPersistHook;
+        if (hook != null) {
+            hook.accept(checkpoint);
+        }
+        task.setPublishPhase(checkpoint.phase());
+        task.setTargetExistedBeforePublish(checkpoint.targetExistedBeforePublish());
+        task.setTempRemotePath(checkpoint.tempRemotePath());
+        task.setBackupRemotePath(checkpoint.backupRemotePath());
+        task.setRecoveryRequired(checkpoint.recoveryRequired());
+        task.setRecoveryReason(checkpoint.recoveryReason());
+        task.setRecoveryUpdatedAt(Instant.now());
+        if (uploadJobRepository != null) {
+            uploadJobRepository.save(task.toJobRecord());
+            notifyHistoryListeners();
+        }
     }
 
     private void persistTaskRecord(UploadTask task) {

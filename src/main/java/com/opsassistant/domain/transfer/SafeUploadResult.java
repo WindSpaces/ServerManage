@@ -49,7 +49,11 @@ public record SafeUploadResult(
             sb.append(" · ").append(verificationStatus.getDisplayName());
         }
         if (resumedFromTemp) {
-            sb.append(" · 已安全续传");
+            if (verificationStatus == UploadVerificationStatus.SHA256_VERIFIED) {
+                sb.append(" · 已安全续传（SHA-256 内容校验已开启）");
+            } else {
+                sb.append(" · 仅按大小续传（仅校验总大小，不能证明内容一致）");
+            }
         }
         if (hasBackup()) {
             sb.append(" · 已保留旧文件备份");

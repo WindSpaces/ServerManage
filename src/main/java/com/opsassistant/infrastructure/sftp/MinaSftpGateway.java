@@ -5,6 +5,8 @@ import com.opsassistant.domain.server.HostKeyInfo;
 import com.opsassistant.domain.server.RemoteFileEntry;
 import com.opsassistant.domain.server.ServerProfile;
 import com.opsassistant.domain.transfer.OriginalFileSafety;
+import com.opsassistant.domain.transfer.PublishPhase;
+import com.opsassistant.domain.transfer.PublishPlanCheckpoint;
 import com.opsassistant.domain.transfer.SafeDownloadOptions;
 import com.opsassistant.domain.transfer.SafeDownloadResult;
 import com.opsassistant.domain.transfer.SafeUploadOptions;
@@ -446,6 +448,7 @@ public class MinaSftpGateway implements SftpGateway {
             int preservedPerms = (targetExisted && existingTargetAttrs.getPermissions() > 0)
                     ? (existingTargetAttrs.getPermissions() & 07777)
                     : 0;
+            long originalTargetSize = targetExisted ? existingTargetAttrs.getSize() : -1L;
 
             String tempRemotePath;
             long resumeOffset = 0L;
@@ -545,14 +548,24 @@ public class MinaSftpGateway implements SftpGateway {
                         : "上传已取消：已清理临时文件");
             }
 
-            // Phase 2: Verify closed temporary file exists, is regular non-symlink, matches exact local size,
-            // and optionally verify SHA-256 integrity (SFTP extension -> fixed read-only command -> explicit SIZE_ONLY)
+            // Phase 2: Record TEMP_WRITTEN checkpoint, verify closed temporary file exists, is regular non-symlink,
+            // matches exact local size, and optionally verify SHA-256 integrity
+            emitCheckpointOrAbortBeforeTouch(effectiveOpts,
+                    new PublishPlanCheckpoint(PublishPhase.TEMP_WRITTEN, targetExisted, remoteFullPath,
+                            tempRemotePath, null, false, null),
+                    tempRemotePath, targetExisted);
+
             if (effectiveOpts.onVerifying() != null) {
                 effectiveOpts.onVerifying().run();
             }
             verifyRemoteTempFile(tempRemotePath, localSize, targetExisted);
             ChecksumCheckOutcome checksum = verifyRemoteTempSha256IfRequested(
                     localFile, tempRemotePath, targetExisted, effectiveOpts, cancelFlag);
+
+            emitCheckpointOrAbortBeforeTouch(effectiveOpts,
+                    new PublishPlanCheckpoint(PublishPhase.TEMP_VERIFIED, targetExisted, remoteFullPath,
+                            tempRemotePath, null, false, null),
+                    tempRemotePath, targetExisted);
 
             if (preservedPerms > 0) {
                 try {
@@ -564,12 +577,12 @@ public class MinaSftpGateway implements SftpGateway {
                 }
             }
 
-            // Phase 3: Publish temp file to final target safely (atomic or backup+rollback)
+            // Phase 3: Publish temp file to final target safely (atomic or durable backup+rollback)
             if (effectiveOpts.onReplacing() != null) {
                 effectiveOpts.onReplacing().run();
             }
             return publishVerifiedRemoteTemp(
-                    tempRemotePath, remoteFullPath, localSize, targetExisted,
+                    tempRemotePath, remoteFullPath, localSize, targetExisted, originalTargetSize,
                     effectiveOpts, checksum, resumedFromTemp);
             }
         } finally {
@@ -646,8 +659,14 @@ public class MinaSftpGateway implements SftpGateway {
             }
         }
 
-        // Priority 3: Neither available -> explicitly report SIZE_ONLY (NEVER claim SHA-256 verified)
+        // Priority 3: Neither available
         if (remoteSha == null) {
+            if (opts.requireSha256Strict()) {
+                cleanupRemoteTempSilently(tempRemotePath);
+                throw new SftpException(SftpException.ErrorKind.VERIFICATION_FAILED,
+                        "安全续传要求完成 SHA-256 内容校验，但当前服务端不支持且无法完成 SHA-256 校验，已阻断发布" + safetyNote,
+                        "Strict SHA-256 required for safe resume, but server could not compute SHA-256");
+            }
             return new ChecksumCheckOutcome(
                     UploadVerificationStatus.SIZE_VERIFIED,
                     UploadVerificationMethod.SIZE_ONLY,
@@ -704,15 +723,52 @@ public class MinaSftpGateway implements SftpGateway {
         }
     }
 
+    private void emitCheckpointOrAbortBeforeTouch(SafeUploadOptions opts,
+                                                  PublishPlanCheckpoint checkpoint,
+                                                  String tempToCleanOnFailure,
+                                                  boolean targetExisted) {
+        if (opts == null || opts.onPublishCheckpoint() == null) {
+            return;
+        }
+        try {
+            opts.onPublishCheckpoint().accept(checkpoint);
+        } catch (Exception e) {
+            if (tempToCleanOnFailure != null) {
+                cleanupRemoteTempSilently(tempToCleanOnFailure);
+            }
+            String msg = targetExisted
+                    ? "无法记录可恢复发布状态，原文件未修改：" + e.getMessage()
+                    : "无法记录发布状态，已中止发布：" + e.getMessage();
+            throw new SftpException(SftpException.ErrorKind.LOCAL_FILE_ERROR, msg,
+                    LogSanitizer.sanitize(e.getMessage()), e);
+        }
+    }
+
+    private void emitCheckpointBestEffort(SafeUploadOptions opts, PublishPlanCheckpoint checkpoint) {
+        if (opts == null || opts.onPublishCheckpoint() == null) {
+            return;
+        }
+        try {
+            opts.onPublishCheckpoint().accept(checkpoint);
+        } catch (Exception e) {
+            log.warn("Failed to persist post-publish checkpoint {}: {}", checkpoint.phase(), e.getMessage());
+        }
+    }
+
     private SafeUploadResult publishVerifiedRemoteTemp(String tempRemotePath,
                                                        String remoteFullPath,
                                                        long verifiedBytes,
                                                        boolean targetExisted,
+                                                       long originalTargetSize,
                                                        SafeUploadOptions opts,
                                                        ChecksumCheckOutcome checksum,
                                                        boolean resumedFromTemp) {
         // Case 1: New target (did not exist before upload)
         if (!targetExisted) {
+            emitCheckpointOrAbortBeforeTouch(opts,
+                    new PublishPlanCheckpoint(PublishPhase.TARGET_REPLACING, false, remoteFullPath,
+                            tempRemotePath, null, false, null),
+                    tempRemotePath, false);
             try {
                 // Re-check in case another process created the file during upload
                 if (statIfExists(remoteFullPath) != null) {
@@ -722,6 +778,9 @@ public class MinaSftpGateway implements SftpGateway {
                             "Concurrent target creation detected");
                 }
                 sftpClient.rename(tempRemotePath, remoteFullPath);
+                emitCheckpointBestEffort(opts,
+                        new PublishPlanCheckpoint(PublishPhase.COMPLETED, false, remoteFullPath,
+                                null, null, false, null));
                 return new SafeUploadResult(
                         remoteFullPath, tempRemotePath, null, verifiedBytes,
                         checksum.verificationStatus(), checksum.verificationMethod(),
@@ -738,11 +797,24 @@ public class MinaSftpGateway implements SftpGateway {
             }
         }
 
-        // Case 2: Overwrite existing target WITHOUT retaining backup
+        // Case 2: Overwrite existing target WITHOUT retaining backup -> MUST use true atomic overwrite, else refuse
         boolean shouldKeepBackup = opts.retainBackupOnOverwrite() && opts.backupRetentionDays() > 0;
-        if (!shouldKeepBackup && supportsAtomicOverwrite()) {
+        if (!shouldKeepBackup) {
+            if (!supportsAtomicOverwrite()) {
+                cleanupRemoteTempSilently(tempRemotePath);
+                throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
+                        "当前服务器不支持原子覆盖替换，为防止原文件受损，已拒绝不保留备份的覆盖发布（原文件保持完整）。请保留旧文件备份后重试：" + remoteFullPath,
+                        "Non-backup overwrite refused because server lacks atomic overwrite");
+            }
+            emitCheckpointOrAbortBeforeTouch(opts,
+                    new PublishPlanCheckpoint(PublishPhase.TARGET_REPLACING, true, remoteFullPath,
+                            tempRemotePath, null, false, null),
+                    tempRemotePath, true);
             try {
                 performAtomicOverwrite(tempRemotePath, remoteFullPath);
+                emitCheckpointBestEffort(opts,
+                        new PublishPlanCheckpoint(PublishPhase.COMPLETED, true, remoteFullPath,
+                                null, null, false, null));
                 return new SafeUploadResult(
                         remoteFullPath, tempRemotePath, null, verifiedBytes,
                         checksum.verificationStatus(), checksum.verificationMethod(),
@@ -750,19 +822,46 @@ public class MinaSftpGateway implements SftpGateway {
                         OriginalFileSafety.REPLACED_ATOMICALLY,
                         true, true, resumedFromTemp);
             } catch (Exception e) {
-                log.debug("Direct atomic overwrite failed for {}, falling back to backup+rollback: {}",
-                        remoteFullPath, e.getMessage());
+                cleanupRemoteTempSilently(tempRemotePath);
+                emitCheckpointBestEffort(opts,
+                        new PublishPlanCheckpoint(PublishPhase.NONE, true, remoteFullPath,
+                                null, null, false, "原子覆盖失败，原文件未修改"));
+                throw new SftpException(SftpException.ErrorKind.TRANSFER_INTERRUPTED,
+                        "原子覆盖发布失败，原文件保持完整：" + remoteFullPath,
+                        LogSanitizer.sanitize(e.getMessage()), e);
             }
         }
 
+        // Precompute deterministic backup path and persist durable publish plan BEFORE touching original target!
         String backupPath = RemoteTempBackupNaming.newRemoteBackupPath(remoteFullPath, Instant.now());
+        emitCheckpointOrAbortBeforeTouch(opts,
+                new PublishPlanCheckpoint(PublishPhase.BACKUP_CREATING, true, remoteFullPath,
+                        tempRemotePath, backupPath, false, null),
+                tempRemotePath, true);
 
         // Case 3: Zero-gap backup + atomic overwrite when server supports BOTH copy-data and atomic overwrite
-        if (shouldKeepBackup && supportsCopyData() && supportsAtomicOverwrite()) {
+        if (supportsCopyData() && supportsAtomicOverwrite()) {
             boolean backupCopied = tryServerSideCopyBackup(remoteFullPath, backupPath);
             if (backupCopied) {
                 try {
+                    emitCheckpointOrAbortBeforeTouch(opts,
+                            new PublishPlanCheckpoint(PublishPhase.BACKUP_READY, true, remoteFullPath,
+                                    tempRemotePath, backupPath, false, null),
+                            null, true);
+                    emitCheckpointOrAbortBeforeTouch(opts,
+                            new PublishPlanCheckpoint(PublishPhase.TARGET_REPLACING, true, remoteFullPath,
+                                    tempRemotePath, backupPath, false, null),
+                            null, true);
+                } catch (SftpException dbErr) {
+                    cleanupRemoteTempSilently(tempRemotePath);
+                    cleanupRemoteTempSilently(backupPath);
+                    throw dbErr;
+                }
+                try {
                     performAtomicOverwrite(tempRemotePath, remoteFullPath);
+                    emitCheckpointBestEffort(opts,
+                            new PublishPlanCheckpoint(PublishPhase.COMPLETED, true, remoteFullPath,
+                                    null, backupPath, false, null));
                     return new SafeUploadResult(
                             remoteFullPath, tempRemotePath, backupPath, verifiedBytes,
                             checksum.verificationStatus(), checksum.verificationMethod(),
@@ -772,6 +871,9 @@ public class MinaSftpGateway implements SftpGateway {
                 } catch (Exception e) {
                     cleanupRemoteTempSilently(tempRemotePath);
                     cleanupRemoteTempSilently(backupPath);
+                    emitCheckpointBestEffort(opts,
+                            new PublishPlanCheckpoint(PublishPhase.NONE, true, remoteFullPath,
+                                    null, null, false, "原子替换失败，原文件保持完整"));
                     throw new SftpException(SftpException.ErrorKind.TRANSFER_INTERRUPTED,
                             "原子替换发布失败，原文件保持完整：" + remoteFullPath,
                             LogSanitizer.sanitize(e.getMessage()), e);
@@ -779,60 +881,118 @@ public class MinaSftpGateway implements SftpGateway {
             }
         }
 
-        // Case 4: Universal safe two-phase switch with automatic rollback (works on all SFTP v3/v4/v5/v6 servers)
-        boolean movedOriginalToBackup = false;
+        // Case 4: Universal recoverable two-phase switch with durable publish plan & automatic rollback
         try {
             sftpClient.rename(remoteFullPath, backupPath);
-            movedOriginalToBackup = true;
         } catch (Exception e) {
             cleanupRemoteTempSilently(tempRemotePath);
+            emitCheckpointBestEffort(opts,
+                    new PublishPlanCheckpoint(PublishPhase.NONE, true, remoteFullPath,
+                            null, null, false, "创建旧文件备份失败，原文件未修改"));
             throw new SftpException(SftpException.ErrorKind.TRANSFER_INTERRUPTED,
                     "创建旧文件备份失败，已中止替换，原文件保持完整：" + remoteFullPath,
                     LogSanitizer.sanitize(e.getMessage()), e);
         }
 
+        // Verify backup exists and matches original target size BEFORE proceeding
+        try {
+            SftpClient.Attributes bakAttrs = sftpClient.lstat(backupPath);
+            if (bakAttrs == null || !bakAttrs.isRegularFile()
+                    || (originalTargetSize >= 0 && bakAttrs.getSize() != originalTargetSize)) {
+                throw new IOException("备份文件大小与原文件不一致");
+            }
+        } catch (Exception verifyBakErr) {
+            boolean restored = tryRollbackBackup(backupPath, remoteFullPath);
+            if (restored) {
+                cleanupRemoteTempSilently(tempRemotePath);
+                emitCheckpointBestEffort(opts,
+                        new PublishPlanCheckpoint(PublishPhase.NONE, true, remoteFullPath,
+                                null, null, false, "备份校验失败，已自动恢复原文件"));
+                throw new SftpException(SftpException.ErrorKind.TRANSFER_INTERRUPTED,
+                        "旧文件备份校验异常，已自动从备份恢复原文件：" + remoteFullPath,
+                        LogSanitizer.sanitize(verifyBakErr.getMessage()), verifyBakErr);
+            } else {
+                emitCheckpointBestEffort(opts,
+                        new PublishPlanCheckpoint(PublishPhase.NEED_RECOVERY, true, remoteFullPath,
+                                tempRemotePath, backupPath, true,
+                                "备份校验后自动回滚受阻，请重连服务器核查恢复"));
+                throw new SftpException(SftpException.ErrorKind.TRANSFER_INTERRUPTED,
+                        "发布未完成且自动恢复受阻，旧文件备份位于：" + backupPath,
+                        LogSanitizer.sanitize(verifyBakErr.getMessage()), verifyBakErr);
+            }
+        }
+
+        // Persist BACKUP_READY and TARGET_REPLACING; if persistence fails here, immediately rollback original file
+        try {
+            if (opts != null && opts.onPublishCheckpoint() != null) {
+                opts.onPublishCheckpoint().accept(
+                        new PublishPlanCheckpoint(PublishPhase.BACKUP_READY, true, remoteFullPath,
+                                tempRemotePath, backupPath, false, null));
+                opts.onPublishCheckpoint().accept(
+                        new PublishPlanCheckpoint(PublishPhase.TARGET_REPLACING, true, remoteFullPath,
+                                tempRemotePath, backupPath, false, null));
+            }
+        } catch (Exception persistErr) {
+            boolean restored = tryRollbackBackup(backupPath, remoteFullPath);
+            if (restored) {
+                cleanupRemoteTempSilently(tempRemotePath);
+                throw new SftpException(SftpException.ErrorKind.LOCAL_FILE_ERROR,
+                        "更新发布状态失败，已自动从备份恢复原文件：" + persistErr.getMessage(),
+                        LogSanitizer.sanitize(persistErr.getMessage()), persistErr);
+            } else {
+                throw new SftpException(SftpException.ErrorKind.LOCAL_FILE_ERROR,
+                        "更新发布状态失败且自动恢复受阻，原文件备份位于：" + backupPath,
+                        LogSanitizer.sanitize(persistErr.getMessage()), persistErr);
+            }
+        }
+
+        // Second rename: promote verified temp file into final target
         try {
             sftpClient.rename(tempRemotePath, remoteFullPath);
         } catch (Exception publishErr) {
-            // Mandatory rollback: restore backup back to original path immediately
-            boolean restored = false;
-            try {
-                sftpClient.rename(backupPath, remoteFullPath);
-                restored = true;
-            } catch (Exception rollbackErr) {
-                log.error("CRITICAL: Failed to rollback {} from backup {}: {}",
-                        remoteFullPath, backupPath, rollbackErr.getMessage());
-            }
-            cleanupRemoteTempSilently(tempRemotePath);
+            boolean restored = tryRollbackBackup(backupPath, remoteFullPath);
             if (restored) {
+                cleanupRemoteTempSilently(tempRemotePath);
+                emitCheckpointBestEffort(opts,
+                        new PublishPlanCheckpoint(PublishPhase.NONE, true, remoteFullPath,
+                                null, null, false, "发布失败，已恢复原文件"));
                 throw new SftpException(SftpException.ErrorKind.TRANSFER_INTERRUPTED,
                         "发布新文件失败，已自动从备份恢复原文件，原文件保持完整：" + remoteFullPath,
                         LogSanitizer.sanitize(publishErr.getMessage()), publishErr);
             } else {
+                // Keep BOTH backupPath and tempRemotePath intact for post-reconnect recovery!
+                emitCheckpointBestEffort(opts,
+                        new PublishPlanCheckpoint(PublishPhase.NEED_RECOVERY, true, remoteFullPath,
+                                tempRemotePath, backupPath, true,
+                                "发布未完成，旧文件备份仍在，请先恢复"));
                 throw new SftpException(SftpException.ErrorKind.TRANSFER_INTERRUPTED,
-                        "发布新文件失败且自动恢复受阻，原文件完整备份保存在：" + backupPath,
+                        "发布未完成，旧文件备份仍在，自动恢复受阻。请重连后恢复：" + backupPath,
                         LogSanitizer.sanitize(publishErr.getMessage()), publishErr);
             }
         }
 
-        // Published successfully! Handle backup retention policy
-        String finalBackupPath = backupPath;
-        OriginalFileSafety safety = OriginalFileSafety.BACKUP_RETAINED;
-        if (!shouldKeepBackup && movedOriginalToBackup) {
-            try {
-                sftpClient.remove(backupPath);
-                finalBackupPath = null;
-                safety = OriginalFileSafety.REPLACED_ATOMICALLY;
-            } catch (Exception e) {
-                log.debug("Could not immediately remove backup {}: {}", backupPath, e.getMessage());
-            }
-        }
+        emitCheckpointBestEffort(opts,
+                new PublishPlanCheckpoint(PublishPhase.COMPLETED, true, remoteFullPath,
+                        null, backupPath, false, null));
         return new SafeUploadResult(
-                remoteFullPath, tempRemotePath, finalBackupPath, verifiedBytes,
+                remoteFullPath, tempRemotePath, backupPath, verifiedBytes,
                 checksum.verificationStatus(), checksum.verificationMethod(),
                 checksum.localSha256(), checksum.remoteSha256(),
-                safety,
+                OriginalFileSafety.BACKUP_RETAINED,
                 true, false, resumedFromTemp);
+    }
+
+    private boolean tryRollbackBackup(String backupPath, String remoteFullPath) {
+        try {
+            if (sftpClient != null && sftpClient.isOpen()) {
+                sftpClient.rename(backupPath, remoteFullPath);
+                return true;
+            }
+        } catch (Exception rollbackErr) {
+            log.error("CRITICAL: Failed to rollback {} from backup {}: {}",
+                    remoteFullPath, backupPath, rollbackErr.getMessage());
+        }
+        return false;
     }
 
     private boolean supportsAtomicOverwrite() {
@@ -1186,14 +1346,147 @@ public class MinaSftpGateway implements SftpGateway {
     }
 
     @Override
-    public List<String> cleanupExpiredBackups(String remoteDir, int retentionDays, Instant now) {
+    public UploadVerificationMethod probeSha256Capability(boolean allowReadOnlyHashCommand) {
+        synchronized (sftpLock) {
+            if (!isConnected()) {
+                return UploadVerificationMethod.SIZE_ONLY;
+            }
+            if (allowServerExtensions && sftpClient != null) {
+                try {
+                    CheckFileNameExtension checkExt = sftpClient.getExtension(CheckFileNameExtension.class);
+                    if (checkExt != null && checkExt.isSupported()) {
+                        return UploadVerificationMethod.SFTP_CHECK_FILE_EXTENSION;
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (allowReadOnlyHashCommand) {
+                try {
+                    String out = executeReadOnlyCommand(
+                            "if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1; then echo OK; fi",
+                            Duration.ofSeconds(5));
+                    if (out != null && out.contains("OK")) {
+                        return UploadVerificationMethod.READONLY_EXEC_SHA256;
+                    }
+                } catch (Exception ignored) {}
+            }
+            return UploadVerificationMethod.SIZE_ONLY;
+        }
+    }
+
+    @Override
+    public void restoreFromManagedBackup(String backupRemotePath, String targetRemotePath, boolean overwriteExistingTarget) {
         synchronized (sftpLock) {
             ensureConnected();
+            if (!RemoteTempBackupNaming.isBackupFileName(backupRemotePath)) {
+                throw new IllegalArgumentException("仅允许从本应用创建的备份文件恢复：" + backupRemotePath);
+            }
+            SftpClient.Attributes bakAttrs = statIfExists(backupRemotePath);
+            if (bakAttrs == null || !bakAttrs.isRegularFile()) {
+                throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
+                        "远程备份文件不存在，无法恢复：" + backupRemotePath, "Missing backup");
+            }
+            SftpClient.Attributes targetAttrs = statIfExists(targetRemotePath);
+            try {
+                if (targetAttrs == null) {
+                    sftpClient.rename(backupRemotePath, targetRemotePath);
+                    log.info("Restored {} from managed backup {}", targetRemotePath, backupRemotePath);
+                    return;
+                }
+                if (!overwriteExistingTarget) {
+                    throw new SftpException(SftpException.ErrorKind.CONFLICT,
+                            "远程正式文件已存在且未授权覆盖恢复：" + targetRemotePath, "Target exists");
+                }
+                if (supportsAtomicOverwrite()) {
+                    performAtomicOverwrite(backupRemotePath, targetRemotePath);
+                    log.info("Atomically restored {} from managed backup {}", targetRemotePath, backupRemotePath);
+                    return;
+                }
+                // Safe non-atomic restore when target exists: move existing target to safety backup first
+                String displaced = RemoteTempBackupNaming.newRemoteBackupPath(targetRemotePath, Instant.now());
+                sftpClient.rename(targetRemotePath, displaced);
+                try {
+                    sftpClient.rename(backupRemotePath, targetRemotePath);
+                    cleanupRemoteTempSilently(displaced);
+                } catch (Exception restoreErr) {
+                    tryRollbackBackup(displaced, targetRemotePath);
+                    throw restoreErr;
+                }
+            } catch (SftpException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new SftpException(SftpException.ErrorKind.REMOTE_PATH_ERROR,
+                        "从备份恢复旧文件失败：" + targetRemotePath, LogSanitizer.sanitize(e.getMessage()), e);
+            }
+        }
+    }
+
+    @Override
+    public SafeUploadResult continuePublishFromVerifiedTemp(Path localFile,
+                                                            String tempRemotePath,
+                                                            String targetRemotePath,
+                                                            String backupRemotePath,
+                                                            boolean verifySha256,
+                                                            boolean allowReadOnlyHashCommand) {
+        synchronized (sftpLock) {
+            ensureConnected();
+            if (!RemoteTempBackupNaming.isUploadTempFileName(tempRemotePath)) {
+                throw new IllegalArgumentException("仅允许从本应用创建的临时文件继续发布：" + tempRemotePath);
+            }
+            long expectedSize;
+            try {
+                if (localFile == null || !Files.isRegularFile(localFile)) {
+                    throw new SftpException(SftpException.ErrorKind.LOCAL_FILE_ERROR,
+                            "本地源文件不存在，无法核对临时文件完整性：" + localFile, "Missing local file");
+                }
+                expectedSize = Files.size(localFile);
+            } catch (SftpException e) {
+                throw e;
+            } catch (IOException e) {
+                throw new SftpException(SftpException.ErrorKind.LOCAL_FILE_ERROR,
+                        "无法读取本地源文件大小：" + localFile, LogSanitizer.sanitize(e.getMessage()), e);
+            }
+
+            if (statIfExists(targetRemotePath) != null) {
+                throw new SftpException(SftpException.ErrorKind.CONFLICT,
+                        "远程正式路径已存在文件，请先核查后再操作：" + targetRemotePath, "Target already exists");
+            }
+            verifyRemoteTempFile(tempRemotePath, expectedSize, true);
+            SafeUploadOptions verifyOpts = new SafeUploadOptions(
+                    true, true, RemoteTempBackupNaming.DEFAULT_BACKUP_RETENTION_DAYS,
+                    verifySha256, allowReadOnlyHashCommand, false,
+                    null, null, null, null, null);
+            ChecksumCheckOutcome checksum = verifyRemoteTempSha256IfRequested(
+                    localFile, tempRemotePath, true, verifyOpts, null);
+            try {
+                sftpClient.rename(tempRemotePath, targetRemotePath);
+                return new SafeUploadResult(
+                        targetRemotePath, tempRemotePath, backupRemotePath, expectedSize,
+                        checksum.verificationStatus(), checksum.verificationMethod(),
+                        checksum.localSha256(), checksum.remoteSha256(),
+                        OriginalFileSafety.BACKUP_RETAINED,
+                        true, false, false);
+            } catch (Exception e) {
+                throw new SftpException(SftpException.ErrorKind.TRANSFER_INTERRUPTED,
+                        "继续发布临时文件失败（旧文件备份仍保留在 " + backupRemotePath + "）：" + targetRemotePath,
+                        LogSanitizer.sanitize(e.getMessage()), e);
+            }
+        }
+    }
+
+    @Override
+    public List<String> cleanupExpiredBackups(String remoteDir, int retentionDays, Instant now, Set<String> protectedBackupPaths) {
+        synchronized (sftpLock) {
+            ensureConnected();
+            Set<String> protectedSet = protectedBackupPaths == null ? Set.of() : protectedBackupPaths;
             List<RemoteFileEntry> entries = listDirectory(remoteDir);
             List<String> removed = new ArrayList<>();
             Instant refNow = now == null ? Instant.now() : now;
             for (RemoteFileEntry entry : entries) {
                 if (entry.directory()) {
+                    continue;
+                }
+                if (protectedSet.contains(entry.fullPath())) {
+                    log.info("Skipped expired cleanup for protected recovery backup: {}", entry.fullPath());
                     continue;
                 }
                 if (RemoteTempBackupNaming.isExpiredBackup(entry.name(), refNow, retentionDays)) {

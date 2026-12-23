@@ -4,6 +4,8 @@ import com.opsassistant.domain.server.HostKeyInfo;
 import com.opsassistant.domain.server.RemoteFileEntry;
 import com.opsassistant.domain.transfer.ConflictDecision;
 import com.opsassistant.domain.transfer.DirectoryUploadPlan;
+import com.opsassistant.domain.transfer.PublishRecoveryInspection;
+import com.opsassistant.domain.transfer.UploadJobRecord;
 import com.opsassistant.domain.transfer.UploadTask;
 import com.opsassistant.infrastructure.sftp.DirectoryExclusionMatcher;
 import com.opsassistant.infrastructure.sftp.HostKeyPromptCallback;
@@ -450,5 +452,184 @@ public final class UiDialogs {
         if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
         if (bytes < 1024L * 1024 * 1024) return String.format("%.2f MB", bytes / (1024.0 * 1024));
         return String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024));
+    }
+
+    public enum RecoveryChoice {
+        RESTORE_BACKUP,
+        CONTINUE_PUBLISH,
+        CONFIRM_COMPLETE_KEEP_TEMP,
+        CONFIRM_COMPLETE_CLEAN_TEMP
+    }
+
+    public record CrossServerTarget(String remoteDirectory, String fileName) {}
+
+    /**
+     * R2-REQ-001: Interactive publish recovery dialog presenting live remote target/backup/temp state
+     * and explicit user-approved recovery actions. Never AI-triggered.
+     */
+    public static Optional<RecoveryChoice> showPublishRecoveryDialog(Window owner, PublishRecoveryInspection inspection) {
+        if (inspection == null || inspection.job() == null) return Optional.empty();
+        UploadJobRecord job = inspection.job();
+        Dialog<RecoveryChoice> dialog = new Dialog<>();
+        if (owner != null) dialog.initOwner(owner);
+        applyTheme(dialog.getDialogPane());
+        dialog.setTitle("覆盖发布中断恢复向导");
+        dialog.setHeaderText("核查并恢复未完成的覆盖发布：" + job.finalName());
+
+        ButtonType restoreBtn = new ButtonType("从备份恢复旧文件"
+                + (inspection.scenario() == PublishRecoveryInspection.Scenario.TARGET_MISSING_AND_BACKUP_EXISTS ? "（推荐）" : ""),
+                ButtonBar.ButtonData.OK_DONE);
+        ButtonType continueBtn = new ButtonType("继续发布新文件（需再次校验）", ButtonBar.ButtonData.LEFT);
+        ButtonType confirmCleanBtn = new ButtonType("确认正式文件无误并清理临时文件", ButtonBar.ButtonData.YES);
+        ButtonType confirmKeepBtn = new ButtonType("确认正式文件无误并结束恢复", ButtonBar.ButtonData.YES);
+        ButtonType closeBtn = new ButtonType("暂不操作", ButtonBar.ButtonData.CANCEL_CLOSE);
+
+        switch (inspection.scenario()) {
+            case TARGET_MISSING_AND_BACKUP_EXISTS -> {
+                if (inspection.tempExists()) {
+                    dialog.getDialogPane().getButtonTypes().setAll(restoreBtn, continueBtn, closeBtn);
+                } else {
+                    dialog.getDialogPane().getButtonTypes().setAll(restoreBtn, closeBtn);
+                }
+            }
+            case TARGET_EXISTS_AND_BACKUP_EXISTS ->
+                    dialog.getDialogPane().getButtonTypes().setAll(confirmKeepBtn, restoreBtn, closeBtn);
+            case TARGET_EXISTS_BACKUP_MISSING_TEMP_EXISTS ->
+                    dialog.getDialogPane().getButtonTypes().setAll(confirmCleanBtn, confirmKeepBtn, closeBtn);
+            case ALREADY_CLEAN ->
+                    dialog.getDialogPane().getButtonTypes().setAll(confirmKeepBtn, closeBtn);
+            case TARGET_MISSING_AND_BACKUP_MISSING ->
+                    dialog.getDialogPane().getButtonTypes().setAll(closeBtn);
+        }
+
+        VBox content = new VBox(8);
+        content.setPadding(new Insets(10));
+        content.setPrefWidth(560);
+
+        GridPane grid = new GridPane();
+        grid.setHgap(10);
+        grid.setVgap(6);
+        grid.addRow(0, boldLabel("目标服务器："), new Label(job.serverNameSnapshot()));
+        grid.addRow(1, boldLabel("正式路径："), wrapLabel(job.targetFullPath() + "（"
+                + (inspection.targetExists() ? "存在，" + formatReadableSize(inspection.targetSize()) : "不存在") + "）"));
+        grid.addRow(2, boldLabel("旧文件备份："), wrapLabel(
+                (job.backupRemotePath() == null ? "无" : job.backupRemotePath()) + "（"
+                        + (inspection.backupExists() ? "存在，" + formatReadableSize(inspection.backupSize()) : "不存在") + "）"));
+        grid.addRow(3, boldLabel("临时文件："), wrapLabel(
+                (job.tempRemotePath() == null ? "无" : job.tempRemotePath()) + "（"
+                        + (inspection.tempExists() ? "存在，" + formatReadableSize(inspection.tempSize()) : "不存在") + "）"));
+        grid.addRow(4, boldLabel("发布阶段："), new Label(job.publishPhase().getDisplayName()));
+
+        Label diagLbl = wrapLabel("实测诊断：" + inspection.diagnosticSummary());
+        Label recLbl = wrapLabel("建议操作：" + inspection.recommendedAction());
+        recLbl.getStyleClass().add("warning-strong-text");
+
+        content.getChildren().addAll(grid, diagLbl, recLbl);
+        dialog.getDialogPane().setContent(content);
+
+        dialog.setResultConverter(btn -> {
+            if (btn == restoreBtn) return RecoveryChoice.RESTORE_BACKUP;
+            if (btn == continueBtn) return RecoveryChoice.CONTINUE_PUBLISH;
+            if (btn == confirmCleanBtn) return RecoveryChoice.CONFIRM_COMPLETE_CLEAN_TEMP;
+            if (btn == confirmKeepBtn) return RecoveryChoice.CONFIRM_COMPLETE_KEEP_TEMP;
+            return null;
+        });
+        return dialog.showAndWait();
+    }
+
+    /**
+     * R2-REQ-002: Explicit cross-server upload confirmation showing source server, current target server,
+     * local file, and full target remote path.
+     */
+    public static Optional<CrossServerTarget> showCrossServerUploadConfirmDialog(Window owner,
+                                                                                 UploadJobRecord sourceRecord,
+                                                                                 String currentServerName,
+                                                                                 String defaultRemoteDir) {
+        Dialog<CrossServerTarget> dialog = new Dialog<>();
+        if (owner != null) dialog.initOwner(owner);
+        applyTheme(dialog.getDialogPane());
+        dialog.setTitle("确认上传到当前服务器");
+        dialog.setHeaderText("跨服务器上传确认（不会改写原历史记录的服务器信息）");
+
+        ButtonType confirmBtn = new ButtonType("确认上传到当前服务器", ButtonBar.ButtonData.OK_DONE);
+        ButtonType cancelBtn = new ButtonType("取消", ButtonBar.ButtonData.CANCEL_CLOSE);
+        dialog.getDialogPane().getButtonTypes().setAll(confirmBtn, cancelBtn);
+
+        VBox content = new VBox(10);
+        content.setPadding(new Insets(10));
+        content.setPrefWidth(540);
+
+        String srcSrv = (sourceRecord.serverNameSnapshot() == null || sourceRecord.serverNameSnapshot().isBlank())
+                ? "未知服务器" : sourceRecord.serverNameSnapshot();
+        String initDir = (defaultRemoteDir == null || defaultRemoteDir.isBlank())
+                ? sourceRecord.remoteDirectory() : defaultRemoteDir;
+
+        TextField remoteDirField = new TextField(initDir == null ? "/" : initDir);
+        TextField fileNameField = new TextField(sourceRecord.finalName() == null ? "" : sourceRecord.finalName());
+        Label previewFullPath = wrapLabel("");
+        previewFullPath.setStyle("-fx-font-weight: bold;");
+
+        Runnable refreshPreview = () -> {
+            String d = remoteDirField.getText() == null ? "/" : remoteDirField.getText().trim();
+            String f = fileNameField.getText() == null ? "" : fileNameField.getText().trim();
+            String full = (d.isEmpty() || "/".equals(d)) ? "/" + f : (d.endsWith("/") ? d + f : d + "/" + f);
+            previewFullPath.setText(currentServerName + " : " + full);
+            Node ok = dialog.getDialogPane().lookupButton(confirmBtn);
+            if (ok != null) {
+                ok.setDisable(d.isEmpty() || f.isEmpty() || f.contains("/") || f.contains("\\"));
+            }
+        };
+        remoteDirField.textProperty().addListener((o, ov, nv) -> refreshPreview.run());
+        fileNameField.textProperty().addListener((o, ov, nv) -> refreshPreview.run());
+
+        GridPane grid = new GridPane();
+        grid.setHgap(10);
+        grid.setVgap(8);
+        grid.addRow(0, boldLabel("来源历史服务器："), wrapLabel(srcSrv));
+        grid.addRow(1, boldLabel("当前目标服务器："), wrapLabel(currentServerName));
+        grid.addRow(2, boldLabel("本地源文件："), wrapLabel(sourceRecord.localPath()));
+        grid.addRow(3, boldLabel("目标远程目录："), remoteDirField);
+        grid.addRow(4, boldLabel("目标文件名："), fileNameField);
+        grid.addRow(5, boldLabel("最终上传目标："), previewFullPath);
+        GridPane.setHgrow(remoteDirField, Priority.ALWAYS);
+        GridPane.setHgrow(fileNameField, Priority.ALWAYS);
+
+        Label warn = wrapLabel("说明：此操作将在目标服务器上按常规安全上传流程执行，并重新进行同名文件冲突检查（不会与续传合并，也不会修改原历史记录）。");
+        warn.getStyleClass().add("muted-text");
+
+        content.getChildren().addAll(grid, warn);
+        dialog.getDialogPane().setContent(content);
+        refreshPreview.run();
+
+        dialog.setResultConverter(btn -> btn == confirmBtn
+                ? new CrossServerTarget(remoteDirField.getText().trim(), fileNameField.getText().trim())
+                : null);
+        return dialog.showAndWait();
+    }
+
+    /**
+     * R2-REQ-003: Mandatory risk confirmation dialog for degraded size-only resume.
+     */
+    public static boolean confirmSizeOnlyResumeRisk(Window owner, UploadJobRecord record) {
+        Alert alert = new Alert(Alert.AlertType.WARNING);
+        if (owner != null) alert.initOwner(owner);
+        applyTheme(alert.getDialogPane());
+        alert.setTitle("高风险确认：仅按大小续传");
+        alert.setHeaderText("当前未启用或服务端不支持 SHA-256 内容校验");
+        alert.setContentText(
+                "目标文件：" + record.targetFullPath() + "\n"
+                        + "临时文件：" + record.tempRemotePath() + "\n\n"
+                        + "风险警告：当前只能确认总大小，无法确认续传后的文件内容。如果远端片段损坏，错误文件可能被发布。\n\n"
+                        + "建议先在“设置”页开启 SHA-256 完整性校验后再使用“安全续传”。确定仍要仅按大小续传吗？");
+        ButtonType proceedBtn = new ButtonType("我已知晓风险，仅按大小续传", ButtonBar.ButtonData.OK_DONE);
+        ButtonType cancelBtn = new ButtonType("取消", ButtonBar.ButtonData.CANCEL_CLOSE);
+        alert.getButtonTypes().setAll(proceedBtn, cancelBtn);
+        return alert.showAndWait().orElse(cancelBtn) == proceedBtn;
+    }
+
+    private static Label wrapLabel(String text) {
+        Label l = new Label(text);
+        l.setWrapText(true);
+        return l;
     }
 }

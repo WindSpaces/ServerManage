@@ -2,6 +2,7 @@ package com.opsassistant.ui.view;
 
 import com.opsassistant.app.AppContext;
 import com.opsassistant.application.KnowledgeService;
+import com.opsassistant.domain.ai.CitationValidationResult;
 import com.opsassistant.domain.knowledge.KnowledgeEntry;
 import com.opsassistant.domain.knowledge.KnowledgeSource;
 import com.opsassistant.domain.knowledge.KnowledgeStatus;
@@ -9,6 +10,7 @@ import com.opsassistant.domain.knowledge.UpgradeTemplate;
 import com.opsassistant.infrastructure.document.DocumentParser;
 import com.opsassistant.infrastructure.document.ParsedDocument;
 import com.opsassistant.infrastructure.persistence.AppSettingRepository;
+import com.opsassistant.infrastructure.rag.CitationValidator;
 import com.opsassistant.ui.component.EditorSubPanel;
 import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.MarkdownView;
@@ -87,6 +89,7 @@ public class KnowledgeBaseView extends VBox {
     private KnowledgeEntry editingEntry;
     private boolean isNewDraft = false;
     private boolean forceDraftOnlyOnSave = false;
+    private int pendingAiCitationCount = -1;
     private boolean loadingForm = false;
     private boolean dirty = false;
     private boolean suppressListSelection = false;
@@ -130,8 +133,10 @@ public class KnowledgeBaseView extends VBox {
                 this::requestNewBlankEntry,
                 this::requestCloseEditor
         );
+        this.editorSubPanel.setMinWidth(460);
 
         this.listPane = buildListPane();
+        this.listPane.setMinWidth(290);
         VBox.setVgrow(splitPane, Priority.ALWAYS);
         // P1-2: When no manual is selected, list spans full width without wasting half the viewport
         splitPane.getItems().setAll(listPane);
@@ -394,19 +399,35 @@ public class KnowledgeBaseView extends VBox {
 
         Button archiveBtn = new Button("归档选中");
         archiveBtn.getStyleClass().add("secondary-button");
+        archiveBtn.setMinWidth(Region.USE_PREF_SIZE);
         archiveBtn.setOnAction(e -> archiveSelected());
 
         Button deleteBtn = new Button("删除选中");
         deleteBtn.getStyleClass().add("danger-button");
+        deleteBtn.setMinWidth(Region.USE_PREF_SIZE);
         deleteBtn.setOnAction(e -> deleteSelected());
 
         Region bottomSpacer = new Region();
         HBox.setHgrow(bottomSpacer, Priority.ALWAYS);
-        Label shortcutHint = new Label("快捷键：↑/↓ 选择 · Enter 打开 · Ctrl+S 保存 · Esc 关闭");
+
+        String fullShortcutText = "快捷键：↑/↓ 选择 · Enter 打开 · Ctrl+N 新建 · Ctrl+S 保存 · Esc 关闭";
+        Label shortcutHint = new Label(fullShortcutText);
         shortcutHint.getStyleClass().add("muted-text");
         shortcutHint.setMinWidth(0);
 
-        HBox bottomBar = new HBox(8, archiveBtn, deleteBtn, bottomSpacer, shortcutHint);
+        Label shortcutCompactBadge = new Label("⌨ 快捷键");
+        shortcutCompactBadge.getStyleClass().add("muted-text");
+        shortcutCompactBadge.setMinWidth(Region.USE_PREF_SIZE);
+        shortcutCompactBadge.setTooltip(new Tooltip(fullShortcutText));
+
+        // R2-REQ-007: Never crush destructive buttons into "…"; collapse long hint to tooltip badge when narrow
+        var wideEnough = box.widthProperty().greaterThan(540);
+        shortcutHint.visibleProperty().bind(wideEnough);
+        shortcutHint.managedProperty().bind(wideEnough);
+        shortcutCompactBadge.visibleProperty().bind(wideEnough.not());
+        shortcutCompactBadge.managedProperty().bind(wideEnough.not());
+
+        HBox bottomBar = new HBox(8, archiveBtn, deleteBtn, bottomSpacer, shortcutHint, shortcutCompactBadge);
         bottomBar.setAlignment(Pos.CENTER_LEFT);
         box.getChildren().addAll(entryListView, bottomBar);
         return box;
@@ -424,6 +445,7 @@ public class KnowledgeBaseView extends VBox {
                 () -> {
                     isNewDraft = false;
                     forceDraftOnlyOnSave = false;
+                    pendingAiCitationCount = -1;
                     showEditorPane();
                     editorSubPanel.openWithTransition(false, target.getTitle(), () -> {
                         loadIntoEditor(target);
@@ -573,6 +595,7 @@ public class KnowledgeBaseView extends VBox {
             }
             isNewDraft = true;
             forceDraftOnlyOnSave = false;
+            pendingAiCitationCount = -1;
             KnowledgeEntry entry = new KnowledgeEntry();
             entry.setStatus(KnowledgeStatus.DRAFT);
             entry.setSource(KnowledgeSource.MANUAL);
@@ -598,6 +621,7 @@ public class KnowledgeBaseView extends VBox {
             editingEntry = null;
             isNewDraft = false;
             forceDraftOnlyOnSave = false;
+            pendingAiCitationCount = -1;
             clearDirty();
             editorSubPanel.closeWithTransition(this::hideEditorPane);
         }, null);
@@ -689,13 +713,21 @@ public class KnowledgeBaseView extends VBox {
     }
 
     public void startPrefilledFromAi(String question, String aiAnswerMarkdown) {
-        startPrefilledFromAi(question, aiAnswerMarkdown, null, true);
+        startPrefilledFromAi(question, aiAnswerMarkdown, null, true, 0);
     }
 
     public void startPrefilledFromAi(String question,
                                      String aiAnswerMarkdown,
                                      String validationMetadataNote,
                                      boolean requireDraftOnly) {
+        startPrefilledFromAi(question, aiAnswerMarkdown, validationMetadataNote, requireDraftOnly, 0);
+    }
+
+    public void startPrefilledFromAi(String question,
+                                     String aiAnswerMarkdown,
+                                     String validationMetadataNote,
+                                     boolean requireDraftOnly,
+                                     int providedCitationCount) {
         guardUnsavedThen(() -> {
             suppressListSelection = true;
             try {
@@ -705,6 +737,7 @@ public class KnowledgeBaseView extends VBox {
             }
             isNewDraft = true;
             forceDraftOnlyOnSave = requireDraftOnly;
+            pendingAiCitationCount = providedCitationCount;
             KnowledgeEntry draft = new KnowledgeEntry();
             draft.setTitle(question.length() > 36 ? question.substring(0, 36) : question);
             draft.setAppName("");
@@ -719,11 +752,34 @@ public class KnowledgeBaseView extends VBox {
                 loadIntoEditor(draft);
                 markDirty();
                 String tip = requireDraftOnly
-                        ? "已从 AI 回答预填为草稿（引用未完全通过校验或含未验证来源，首次保存只能保存为“草稿”）。"
+                        ? "已从 AI 回答预填为草稿（引用未完全通过校验或含未验证来源，无法直接通过切换状态保存为已验证）。"
                         : "已从 AI 回答预填草稿，请补充应用名与实际验证结果后再保存。";
                 statusLabel.setText(tip);
             });
         }, null);
+    }
+
+    /**
+     * Deterministic re-validation gate preventing bypass of citation validation by simply flipping the status dropdown (R2-REQ-004).
+     *
+     * @return empty if VERIFIED save is allowed, or a user-facing rejection explanation if blocked
+     */
+    public static Optional<String> validateVerifiedPromotionForAiDraft(boolean forceDraftOnly,
+                                                                       int providedCitationCount,
+                                                                       String contentMarkdown) {
+        if (!forceDraftOnly) {
+            return Optional.empty();
+        }
+        if (providedCitationCount <= 0) {
+            return Optional.of("该内容未基于本机已验证知识库引用来源，首次保存必须保持“草稿”状态；请在真实服务器验证后再手动升级为“已验证”。");
+        }
+        CitationValidationResult recheck = CitationValidator.validate(contentMarkdown, providedCitationCount, true);
+        if (!recheck.isValid()) {
+            return Optional.of("重新执行确定性引用校验仍未通过（" + recheck.status().getDisplayName() + "）：\n"
+                    + String.join("\n", recheck.warnings())
+                    + "\n\n不能仅通过修改状态下拉框绕过校验，请补全缺失操作章节的有效 [REF-n] 引用后重试，或保持“草稿”保存。");
+        }
+        return Optional.empty();
     }
 
     private void loadIntoEditor(KnowledgeEntry entry) {
@@ -759,12 +815,16 @@ public class KnowledgeBaseView extends VBox {
         }
 
         KnowledgeStatus chosenStatus = statusCombo.getValue() == null ? KnowledgeStatus.DRAFT : statusCombo.getValue();
-        if (forceDraftOnlyOnSave && chosenStatus == KnowledgeStatus.VERIFIED) {
-            UiDialogs.showError(getWindow(), "只能保存为草稿",
-                    "该内容来自引用校验未通过或未经验证的 AI 回答，首次保存必须保持“草稿”状态。",
-                    "请先以“草稿”保存并在实际服务器验证步骤无误后，再重新打开手册手动升级为“已验证”。");
-            statusCombo.setValue(KnowledgeStatus.DRAFT);
-            return false;
+        if (chosenStatus == KnowledgeStatus.VERIFIED) {
+            Optional<String> blockedReason = validateVerifiedPromotionForAiDraft(
+                    forceDraftOnlyOnSave, pendingAiCitationCount, contentArea.getText());
+            if (blockedReason.isPresent()) {
+                UiDialogs.showError(getWindow(), "禁止绕过引用校验保存为“已验证”",
+                        "当前内容尚未通过确定性引用校验，仅允许保存为“草稿”状态。",
+                        blockedReason.get());
+                statusCombo.setValue(KnowledgeStatus.DRAFT);
+                return false;
+            }
         }
         if (chosenStatus == KnowledgeStatus.VERIFIED && editingEntry.getStatus() != KnowledgeStatus.VERIFIED) {
             boolean confirmed = UiDialogs.showConfirm(getWindow(),
@@ -798,6 +858,7 @@ public class KnowledgeBaseView extends VBox {
                 Platform.runLater(() -> {
                     isNewDraft = false;
                     forceDraftOnlyOnSave = false;
+                    pendingAiCitationCount = -1;
                     clearDirty();
                     editorSubPanel.updateHeader(false, res.entry().getTitle());
                     refreshEntries();

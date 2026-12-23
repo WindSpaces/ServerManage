@@ -254,9 +254,11 @@ public class RagService {
             parts.add("包含未验证草稿（不代表本机已验证依据）");
         }
         if (validation.status() == CitationValidationStatus.INVALID_REFERENCE) {
-            parts.add("引用校验未通过（存在非法引用编号，只能保存为草稿）");
+            parts.add("引用校验失败，存在不存在的编号（只能保存为草稿）");
         } else if (validation.status() == CitationValidationStatus.NO_CITATIONS) {
-            parts.add("未按知识库格式提供引用（只能保存为草稿）");
+            parts.add("正文未提供知识库引用（只能保存为草稿）");
+        } else if (validation.status() == CitationValidationStatus.INCOMPLETE_CITATIONS) {
+            parts.add("引用不完整，部分操作章节缺少来源（只能保存为草稿）");
         } else if (verifiedKnowledgeUsed) {
             parts.add("本机已验证知识已使用（引用校验通过）");
         }

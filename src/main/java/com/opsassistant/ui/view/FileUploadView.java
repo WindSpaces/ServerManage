@@ -7,6 +7,10 @@ import com.opsassistant.domain.server.RemoteFileEntry;
 import com.opsassistant.domain.transfer.DirectoryUploadPlan;
 import com.opsassistant.domain.transfer.DownloadStatus;
 import com.opsassistant.domain.transfer.DownloadTask;
+import com.opsassistant.domain.transfer.PublishPhase;
+import com.opsassistant.domain.transfer.PublishRecoveryInspection;
+import com.opsassistant.domain.transfer.ResumeMode;
+import com.opsassistant.domain.transfer.SafeUploadResult;
 import com.opsassistant.domain.transfer.UploadJobRecord;
 import com.opsassistant.domain.transfer.UploadStatus;
 import com.opsassistant.domain.transfer.UploadTask;
@@ -114,6 +118,10 @@ public class FileUploadView extends VBox {
 
     private final ObservableList<UploadTask> uploadItems = FXCollections.observableArrayList();
     private final ListView<UploadTask> uploadQueueList = new ListView<>(uploadItems);
+    private final ObservableList<UploadJobRecord> attentionItems = FXCollections.observableArrayList();
+    private final ListView<UploadJobRecord> attentionListView = new ListView<>(attentionItems);
+    private final VBox attentionSection = new VBox(4);
+    private final Label attentionHeaderLabel = new Label("需要处理（未决发布恢复 / 残留临时文件，不受保留期清理）");
     private final ObservableList<UploadJobRecord> historyItems = FXCollections.observableArrayList();
     private final ListView<UploadJobRecord> historyListView = new ListView<>(historyItems);
     private final VBox dropZone = new VBox(8);
@@ -123,9 +131,15 @@ public class FileUploadView extends VBox {
     private final VBox queueContainer = new VBox(8);
     private final VBox historyContainer = new VBox(8);
     private final Label historySummaryLabel = new Label("最近上传记录（零明文凭据）");
+    private final Label resumeCapabilityLabel = new Label("未启用内容校验，安全续传已禁用");
+    private final Button historyRecoverBtn = new Button("核查并恢复");
     private final Button historyReuploadBtn = new Button("再次上传");
+    private final Button historyCrossServerBtn = new Button("上传到当前服务器...");
     private final Button historyResumeBtn = new Button("安全续传");
+    private final Button historySizeResumeBtn = new Button("仅按大小续传");
     private final Button historyCleanupTempBtn = new Button("清理临时文件");
+    private volatile UploadVerificationMethod cachedServerSha256Cap = UploadVerificationMethod.SIZE_ONLY;
+    private boolean syncingHistorySelection = false;
 
     private final Button downloadBtn = new Button("下载选中文件");
     private final Button deleteBtn = new Button("删除选中文件");
@@ -186,6 +200,9 @@ public class FileUploadView extends VBox {
             if (!state.isOperational()) {
                 dirCache.clear();
                 hasLoadedOnce = false;
+                cachedServerSha256Cap = UploadVerificationMethod.SIZE_ONLY;
+            } else {
+                refreshServerSha256CapabilityAsync();
             }
             Platform.runLater(() -> {
                 if (!state.isOperational()) {
@@ -353,33 +370,81 @@ public class FileUploadView extends VBox {
         }
     }
 
+    private void refreshServerSha256CapabilityAsync() {
+        ctx.getBackgroundExecutor().submit(() -> {
+            UploadVerificationMethod cap = ctx.getFileUploadService().probeServerSha256Capability();
+            cachedServerSha256Cap = cap;
+            Platform.runLater(this::syncHistoryActionButtons);
+        });
+    }
+
     private void scheduleHistoryRefresh() {
         if (historyRefreshScheduled.compareAndSet(false, true)) {
             ctx.getBackgroundExecutor().submit(() -> {
                 try {
                     List<UploadJobRecord> recent = ctx.getFileUploadService().listUploadHistory(120);
-                    List<UploadJobRecord> unresolved = ctx.getFileUploadService().listUnresolvedInterruptedTempJobs();
+                    List<UploadJobRecord> unresolved = ctx.getFileUploadService().listUnresolvedRecoveryJobs();
                     int retentionDays = ctx.getFileUploadService().getUploadHistoryRetentionDays();
+                    if (ctx.getServerConnectionService().isConnected()) {
+                        cachedServerSha256Cap = ctx.getFileUploadService().probeServerSha256Capability();
+                    } else {
+                        cachedServerSha256Cap = UploadVerificationMethod.SIZE_ONLY;
+                    }
                     Platform.runLater(() -> {
                         historyRefreshScheduled.set(false);
-                        String selectedId = historyListView.getSelectionModel().getSelectedItem() == null
-                                ? null : historyListView.getSelectionModel().getSelectedItem().id();
-                        historyItems.setAll(recent);
-                        if (selectedId != null) {
-                            for (UploadJobRecord rec : recent) {
-                                if (selectedId.equals(rec.id())) {
-                                    historyListView.getSelectionModel().select(rec);
-                                    break;
+                        UploadJobRecord prevSelected = getSelectedHistoryRecord();
+                        String selectedId = prevSelected == null ? null : prevSelected.id();
+                        boolean wasAttention = attentionListView.getSelectionModel().getSelectedItem() != null;
+
+                        syncingHistorySelection = true;
+                        try {
+                            attentionItems.setAll(unresolved);
+                            historyItems.setAll(recent);
+                            boolean hasAttention = !unresolved.isEmpty();
+                            attentionSection.setVisible(hasAttention);
+                            attentionSection.setManaged(hasAttention);
+                            if (hasAttention) {
+                                long publishRecoverCount = unresolved.stream().filter(UploadJobRecord::needsPublishRecovery).count();
+                                attentionHeaderLabel.setText("需要处理（" + unresolved.size() + " 条"
+                                        + (publishRecoverCount > 0 ? "，含 " + publishRecoverCount + " 条覆盖发布中断待恢复" : "")
+                                        + "，不受保留期删除）");
+                                attentionListView.setPrefHeight(Math.min(185, Math.max(76, unresolved.size() * 78)));
+                            }
+                            if (selectedId != null) {
+                                if (wasAttention) {
+                                    for (UploadJobRecord rec : unresolved) {
+                                        if (selectedId.equals(rec.id())) {
+                                            attentionListView.getSelectionModel().select(rec);
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    for (UploadJobRecord rec : recent) {
+                                        if (selectedId.equals(rec.id())) {
+                                            historyListView.getSelectionModel().select(rec);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
+                        } finally {
+                            syncingHistorySelection = false;
                         }
+
                         historySummaryLabel.setText("最近 " + recent.size() + " 条记录（保留 " + retentionDays + " 天，不存储任何密码/密钥）");
                         boolean hasUnresolved = !unresolved.isEmpty();
                         interruptedJobsBanner.setVisible(hasUnresolved);
                         interruptedJobsBanner.setManaged(hasUnresolved);
                         if (hasUnresolved) {
-                            interruptedJobsLabel.setText("发现 " + unresolved.size()
-                                    + " 条上次未完成/中断的上传任务可能残留远程临时文件（.part）。系统不会自动续传，请在“上传历史”中确认后手动清理或安全续传。");
+                            long publishRecoverCount = unresolved.stream().filter(UploadJobRecord::needsPublishRecovery).count();
+                            if (publishRecoverCount > 0) {
+                                interruptedJobsLabel.setText("⚠ 发现 " + publishRecoverCount
+                                        + " 条覆盖发布未完成/需恢复任务（另有 " + (unresolved.size() - publishRecoverCount)
+                                        + " 条残留临时文件任务），旧文件备份已受保护保留，请在“上传历史”优先核查恢复。");
+                            } else {
+                                interruptedJobsLabel.setText("发现 " + unresolved.size()
+                                        + " 条上次未完成/中断的上传任务可能残留远程临时文件（.part）。系统不会自动续传，请在“上传历史”中确认后手动清理或按校验级别续传。");
+                            }
                         }
                         syncHistoryActionButtons();
                     });
@@ -724,12 +789,134 @@ public class FileUploadView extends VBox {
         HBox histHeader = new HBox(8, historySummaryLabel, refreshHistBtn);
         histHeader.setAlignment(Pos.CENTER_LEFT);
 
+        // Pinned "Needs Attention" group (R2-REQ-001 + R2-REQ-005): NEVER truncated by 120-row limit or retention
+        attentionHeaderLabel.getStyleClass().add("warning-strong-text");
+        attentionListView.setCellFactory(lv -> createHistoryCell());
+        attentionListView.setMaxHeight(190);
+        attentionListView.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> {
+            if (syncingHistorySelection) return;
+            if (n != null) {
+                syncingHistorySelection = true;
+                try {
+                    historyListView.getSelectionModel().clearSelection();
+                } finally {
+                    syncingHistorySelection = false;
+                }
+            }
+            syncHistoryActionButtons();
+        });
+        attentionSection.getChildren().setAll(attentionHeaderLabel, attentionListView);
+        attentionSection.setVisible(false);
+        attentionSection.setManaged(false);
+
         historyListView.setPlaceholder(new Label("暂无历史上传记录"));
-        historyListView.setCellFactory(lv -> new ListCell<>() {
+        historyListView.setCellFactory(lv -> createHistoryCell());
+        historyListView.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> {
+            if (syncingHistorySelection) return;
+            if (n != null) {
+                syncingHistorySelection = true;
+                try {
+                    attentionListView.getSelectionModel().clearSelection();
+                } finally {
+                    syncingHistorySelection = false;
+                }
+            }
+            syncHistoryActionButtons();
+        });
+        VBox.setVgrow(historyListView, Priority.ALWAYS);
+
+        ContextMenu histMenu = buildHistoryContextMenu();
+        historyListView.setContextMenu(histMenu);
+        attentionListView.setContextMenu(histMenu);
+
+        resumeCapabilityLabel.getStyleClass().add("muted-text");
+        resumeCapabilityLabel.setWrapText(true);
+
+        historyRecoverBtn.getStyleClass().add("danger-button");
+        historyRecoverBtn.setMinWidth(Region.USE_PREF_SIZE);
+        historyRecoverBtn.setOnAction(e -> recoverSelectedHistory());
+
+        historyReuploadBtn.getStyleClass().add("primary-button");
+        historyReuploadBtn.setMinWidth(Region.USE_PREF_SIZE);
+        historyReuploadBtn.setOnAction(e -> reuploadSelectedHistory());
+
+        historyCrossServerBtn.getStyleClass().add("secondary-button");
+        historyCrossServerBtn.setMinWidth(Region.USE_PREF_SIZE);
+        historyCrossServerBtn.setOnAction(e -> uploadSelectedHistoryToCurrentServer());
+
+        historyResumeBtn.getStyleClass().add("secondary-button");
+        historyResumeBtn.setMinWidth(Region.USE_PREF_SIZE);
+        historyResumeBtn.setOnAction(e -> resumeSelectedHistory(ResumeMode.SHA256_VERIFIED));
+
+        historySizeResumeBtn.getStyleClass().add("secondary-button");
+        historySizeResumeBtn.setMinWidth(Region.USE_PREF_SIZE);
+        historySizeResumeBtn.setTooltip(new Tooltip("仅校验总大小，不能证明内容一致（高风险）"));
+        historySizeResumeBtn.setOnAction(e -> resumeSelectedHistory(ResumeMode.SIZE_ONLY));
+
+        historyCleanupTempBtn.getStyleClass().add("danger-button");
+        historyCleanupTempBtn.setMinWidth(Region.USE_PREF_SIZE);
+        historyCleanupTempBtn.setOnAction(e -> cleanupSelectedHistoryTemp());
+
+        HBox primaryActions = new HBox(6, historyRecoverBtn, historyReuploadBtn, historyCrossServerBtn);
+        primaryActions.setAlignment(Pos.CENTER_LEFT);
+        HBox resumeActions = new HBox(6, historyResumeBtn, historySizeResumeBtn, historyCleanupTempBtn);
+        resumeActions.setAlignment(Pos.CENTER_LEFT);
+
+        historyContainer.getChildren().setAll(
+                histHeader, attentionSection, historyListView, resumeCapabilityLabel, primaryActions, resumeActions);
+        VBox.setVgrow(historyContainer, Priority.ALWAYS);
+        syncHistoryActionButtons();
+    }
+
+    private ContextMenu buildHistoryContextMenu() {
+        MenuItem recoverMenu = new MenuItem("核查并恢复未完成发布...");
+        recoverMenu.setOnAction(e -> recoverSelectedHistory());
+        MenuItem reuploadMenu = new MenuItem("再次上传到原服务器");
+        reuploadMenu.setOnAction(e -> reuploadSelectedHistory());
+        MenuItem crossServerMenu = new MenuItem("上传到当前服务器...");
+        crossServerMenu.setOnAction(e -> uploadSelectedHistoryToCurrentServer());
+        MenuItem safeResumeMenu = new MenuItem("安全续传（SHA-256 校验）");
+        safeResumeMenu.setOnAction(e -> resumeSelectedHistory(ResumeMode.SHA256_VERIFIED));
+        MenuItem sizeResumeMenu = new MenuItem("仅按大小续传（高风险）...");
+        sizeResumeMenu.setOnAction(e -> resumeSelectedHistory(ResumeMode.SIZE_ONLY));
+        MenuItem cleanupMenu = new MenuItem("清理残留 .part 临时文件");
+        cleanupMenu.setOnAction(e -> cleanupSelectedHistoryTemp());
+        MenuItem copyHashMenu = new MenuItem("复制本地 SHA-256 摘要");
+        copyHashMenu.setOnAction(e -> {
+            UploadJobRecord rec = getSelectedHistoryRecord();
+            if (rec != null && rec.localSha256() != null && !rec.localSha256().isBlank()) {
+                ClipboardContent cc = new ClipboardContent();
+                cc.putString(rec.localSha256());
+                Clipboard.getSystemClipboard().setContent(cc);
+                statusLabel.setText("已复制 SHA-256：" + rec.localSha256());
+            }
+        });
+        ContextMenu histMenu = new ContextMenu(
+                recoverMenu, reuploadMenu, crossServerMenu, safeResumeMenu, sizeResumeMenu, cleanupMenu, copyHashMenu);
+        histMenu.setOnShowing(e -> {
+            boolean connected = ctx.getServerConnectionService().isConnected();
+            UploadJobRecord rec = getSelectedHistoryRecord();
+            boolean hasLeftover = rec != null && rec.hasLeftoverTempFile();
+            boolean shaEnabled = ctx.getFileUploadService().isVerifySha256Enabled();
+            boolean safeCapable = connected && shaEnabled && cachedServerSha256Cap != UploadVerificationMethod.SIZE_ONLY;
+            recoverMenu.setDisable(!connected || rec == null || !rec.needsPublishRecovery());
+            reuploadMenu.setDisable(!connected || rec == null);
+            crossServerMenu.setDisable(!connected || rec == null);
+            safeResumeMenu.setDisable(!safeCapable || !hasLeftover);
+            sizeResumeMenu.setDisable(!connected || !hasLeftover);
+            cleanupMenu.setDisable(!connected || !hasLeftover);
+            copyHashMenu.setDisable(rec == null || rec.localSha256() == null || rec.localSha256().isBlank());
+        });
+        return histMenu;
+    }
+
+    private ListCell<UploadJobRecord> createHistoryCell() {
+        return new ListCell<>() {
             private final VBox cellBox = new VBox(3);
             private final Label titleLbl = new Label();
             private final Label statusBadge = new Label();
             private final Label verifyBadge = new Label();
+            private final Label recoveryBadge = new Label("需恢复发布");
             private final Label tempBadge = new Label("残留 .part");
             private final Label pathLbl = new Label();
             private final Label metaLbl = new Label();
@@ -740,8 +927,9 @@ public class FileUploadView extends VBox {
                 titleLbl.setStyle("-fx-font-weight: bold;");
                 statusBadge.getStyleClass().add("badge");
                 verifyBadge.getStyleClass().add("badge");
+                recoveryBadge.getStyleClass().addAll("badge", "badge-error");
                 tempBadge.getStyleClass().addAll("badge", "badge-warning");
-                HBox top = new HBox(6, titleLbl, statusBadge, verifyBadge, tempBadge);
+                HBox top = new HBox(6, titleLbl, statusBadge, verifyBadge, recoveryBadge, tempBadge);
                 top.setAlignment(Pos.CENTER_LEFT);
                 pathLbl.getStyleClass().add("muted-text");
                 metaLbl.getStyleClass().add("upload-muted-text");
@@ -783,11 +971,15 @@ public class FileUploadView extends VBox {
                 verifyBadge.setManaged(showVerify);
                 if (showVerify) {
                     verifyBadge.setText(vs == UploadVerificationStatus.SHA256_VERIFIED
-                            ? "SHA-256 ✓" : vs.getDisplayName());
+                            ? "SHA-256 ✓" : "仅大小校验");
                     verifyBadge.getStyleClass().removeAll("badge-connected", "badge-disconnected", "badge-warning");
                     verifyBadge.getStyleClass().add(vs == UploadVerificationStatus.SHA256_VERIFIED
                             ? "badge-connected" : "badge-disconnected");
                 }
+
+                boolean needsRec = rec.needsPublishRecovery();
+                recoveryBadge.setVisible(needsRec);
+                recoveryBadge.setManaged(needsRec);
 
                 boolean hasTemp = rec.hasLeftoverTempFile();
                 tempBadge.setVisible(hasTemp);
@@ -800,6 +992,9 @@ public class FileUploadView extends VBox {
                 StringBuilder meta = new StringBuilder(timeStr)
                         .append(" · 耗时 ").append(durStr)
                         .append(" · 校验：").append(vm.getDisplayName());
+                if (rec.publishPhase() != null && rec.publishPhase() != PublishPhase.NONE && rec.publishPhase() != PublishPhase.COMPLETED) {
+                    meta.append(" · 阶段：").append(rec.publishPhase().getDisplayName());
+                }
                 if (rec.localSha256() != null && !rec.localSha256().isBlank()) {
                     String shortHash = rec.localSha256().length() > 12
                             ? rec.localSha256().substring(0, 12) + "…" : rec.localSha256();
@@ -807,7 +1002,9 @@ public class FileUploadView extends VBox {
                 }
                 metaLbl.setText(meta.toString());
 
-                String err = rec.errorSummary();
+                String err = (rec.recoveryReason() != null && !rec.recoveryReason().isBlank() && needsRec)
+                        ? rec.recoveryReason()
+                        : rec.errorSummary();
                 boolean hasErr = err != null && !err.isBlank();
                 summaryLbl.setVisible(hasErr);
                 summaryLbl.setManaged(hasErr);
@@ -815,12 +1012,13 @@ public class FileUploadView extends VBox {
                     summaryLbl.setText(err);
                     summaryLbl.getStyleClass().removeAll("upload-error-text", "upload-muted-text");
                     summaryLbl.getStyleClass().add(
-                            ("FAILED".equals(rec.status()) || "INTERRUPTED".equals(rec.status()))
+                            (needsRec || "FAILED".equals(rec.status()) || "INTERRUPTED".equals(rec.status()))
                                     ? "upload-error-text" : "upload-muted-text");
                 }
 
                 StringBuilder tip = new StringBuilder("目标路径：").append(rec.targetFullPath())
-                        .append("\n本地路径：").append(rec.localPath());
+                        .append("\n本地路径：").append(rec.localPath())
+                        .append("\n发布阶段：").append(rec.publishPhase().getDisplayName());
                 if (rec.localSha256() != null && !rec.localSha256().isBlank()) {
                     tip.append("\n本地 SHA-256：").append(rec.localSha256());
                 }
@@ -836,60 +1034,51 @@ public class FileUploadView extends VBox {
                 setTooltip(new Tooltip(tip.toString()));
                 setGraphic(cellBox);
             }
-        });
-        historyListView.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> syncHistoryActionButtons());
-        VBox.setVgrow(historyListView, Priority.ALWAYS);
+        };
+    }
 
-        MenuItem reuploadMenu = new MenuItem("再次上传此文件");
-        reuploadMenu.setOnAction(e -> reuploadSelectedHistory());
-        MenuItem resumeMenu = new MenuItem("从残留 .part 安全续传");
-        resumeMenu.setOnAction(e -> resumeSelectedHistory());
-        MenuItem cleanupMenu = new MenuItem("清理残留 .part 临时文件");
-        cleanupMenu.setOnAction(e -> cleanupSelectedHistoryTemp());
-        MenuItem copyHashMenu = new MenuItem("复制本地 SHA-256 摘要");
-        copyHashMenu.setOnAction(e -> {
-            UploadJobRecord rec = historyListView.getSelectionModel().getSelectedItem();
-            if (rec != null && rec.localSha256() != null && !rec.localSha256().isBlank()) {
-                ClipboardContent cc = new ClipboardContent();
-                cc.putString(rec.localSha256());
-                Clipboard.getSystemClipboard().setContent(cc);
-                statusLabel.setText("已复制 SHA-256：" + rec.localSha256());
-            }
-        });
-        ContextMenu histMenu = new ContextMenu(reuploadMenu, resumeMenu, cleanupMenu, copyHashMenu);
-        histMenu.setOnShowing(e -> {
-            boolean connected = ctx.getServerConnectionService().isConnected();
-            UploadJobRecord rec = historyListView.getSelectionModel().getSelectedItem();
-            reuploadMenu.setDisable(!connected || rec == null);
-            resumeMenu.setDisable(!connected || rec == null || !rec.hasLeftoverTempFile());
-            cleanupMenu.setDisable(!connected || rec == null || !rec.hasLeftoverTempFile());
-            copyHashMenu.setDisable(rec == null || rec.localSha256() == null || rec.localSha256().isBlank());
-        });
-        historyListView.setContextMenu(histMenu);
-
-        historyReuploadBtn.getStyleClass().add("primary-button");
-        historyReuploadBtn.setOnAction(e -> reuploadSelectedHistory());
-
-        historyResumeBtn.getStyleClass().add("secondary-button");
-        historyResumeBtn.setOnAction(e -> resumeSelectedHistory());
-
-        historyCleanupTempBtn.getStyleClass().add("danger-button");
-        historyCleanupTempBtn.setOnAction(e -> cleanupSelectedHistoryTemp());
-
-        HBox histActions = new HBox(8, historyReuploadBtn, historyResumeBtn, historyCleanupTempBtn);
-        histActions.setAlignment(Pos.CENTER_LEFT);
-
-        historyContainer.getChildren().setAll(histHeader, historyListView, histActions);
-        VBox.setVgrow(historyContainer, Priority.ALWAYS);
-        syncHistoryActionButtons();
+    private UploadJobRecord getSelectedHistoryRecord() {
+        UploadJobRecord att = attentionListView.getSelectionModel().getSelectedItem();
+        if (att != null) return att;
+        return historyListView.getSelectionModel().getSelectedItem();
     }
 
     private void syncHistoryActionButtons() {
         boolean connected = ctx.getServerConnectionService().isConnected();
-        UploadJobRecord rec = historyListView.getSelectionModel().getSelectedItem();
+        UploadJobRecord rec = getSelectedHistoryRecord();
         boolean hasLeftover = rec != null && rec.hasLeftoverTempFile();
+        boolean needsRecovery = rec != null && rec.needsPublishRecovery();
+        boolean shaEnabled = ctx.getFileUploadService().isVerifySha256Enabled();
+        boolean serverSupportsSha = connected && cachedServerSha256Cap != UploadVerificationMethod.SIZE_ONLY;
+        boolean safeResumeReady = connected && shaEnabled && serverSupportsSha;
+
+        if (!connected) {
+            resumeCapabilityLabel.setText("未连接服务器：恢复、再次上传与续传操作已禁用");
+        } else if (safeResumeReady) {
+            resumeCapabilityLabel.setText("续传校验状态：SHA-256 内容校验已开启（" + cachedServerSha256Cap.getDisplayName() + "）");
+        } else if (!shaEnabled) {
+            resumeCapabilityLabel.setText("续传校验状态：未启用内容校验，安全续传已禁用（可在设置开启 SHA-256，或显式点击“仅按大小续传”）");
+        } else {
+            resumeCapabilityLabel.setText("续传校验状态：当前服务端不支持 SHA-256 校验，安全续传已禁用（仅按大小续传不能证明内容一致）");
+        }
+
+        historyRecoverBtn.setVisible(needsRecovery);
+        historyRecoverBtn.setManaged(needsRecovery);
+        historyRecoverBtn.setDisable(!connected || !needsRecovery);
+
         historyReuploadBtn.setDisable(!connected || rec == null);
-        historyResumeBtn.setDisable(!connected || !hasLeftover);
+        historyCrossServerBtn.setDisable(!connected || rec == null);
+
+        historyResumeBtn.setDisable(!safeResumeReady || !hasLeftover);
+        historyResumeBtn.setTooltip(safeResumeReady
+                ? new Tooltip("SHA-256 内容校验已开启：续传完成后将严格校验摘要")
+                : new Tooltip("未启用内容校验或服务端不支持 SHA-256，安全续传已禁用"));
+
+        boolean showSizeOnlyBtn = hasLeftover && !safeResumeReady;
+        historySizeResumeBtn.setVisible(showSizeOnlyBtn);
+        historySizeResumeBtn.setManaged(showSizeOnlyBtn);
+        historySizeResumeBtn.setDisable(!connected || !hasLeftover);
+
         historyCleanupTempBtn.setDisable(!connected || !hasLeftover);
     }
 
@@ -908,8 +1097,74 @@ public class FileUploadView extends VBox {
         };
     }
 
+    private void recoverSelectedHistory() {
+        UploadJobRecord rec = getSelectedHistoryRecord();
+        if (rec == null || !rec.needsPublishRecovery()) return;
+        statusLabel.setText("正在检查远程备份与正式路径状态：" + rec.targetFullPath() + " ...");
+        ctx.getBackgroundExecutor().submit(() -> {
+            try {
+                PublishRecoveryInspection inspection = ctx.getFileUploadService().inspectPublishRecovery(rec);
+                Platform.runLater(() -> {
+                    Optional<UiDialogs.RecoveryChoice> choiceOpt = UiDialogs.showPublishRecoveryDialog(getWindow(), inspection);
+                    if (choiceOpt.isEmpty()) {
+                        statusLabel.setText("已暂缓恢复操作，旧文件备份仍受保护保留。");
+                        return;
+                    }
+                    executeRecoveryChoice(rec, inspection, choiceOpt.get());
+                });
+            } catch (SftpException ex) {
+                Platform.runLater(() -> UiDialogs.showError(getWindow(), "无法核查恢复状态", ex.getUserMessage(), ex.getTechnicalDetail()));
+            } catch (Exception ex) {
+                Platform.runLater(() -> UiDialogs.showError(getWindow(), "无法核查恢复状态", ex.getMessage(), ex.toString()));
+            }
+        });
+    }
+
+    private void executeRecoveryChoice(UploadJobRecord rec,
+                                       PublishRecoveryInspection inspection,
+                                       UiDialogs.RecoveryChoice choice) {
+        statusLabel.setText("正在执行恢复操作：" + rec.targetFullPath() + " ...");
+        ctx.getBackgroundExecutor().submit(() -> {
+            try {
+                String doneMsg;
+                switch (choice) {
+                    case RESTORE_BACKUP -> {
+                        ctx.getFileUploadService().recoverRestoreBackup(rec, inspection.targetExists());
+                        doneMsg = "已从备份成功恢复旧文件：" + rec.targetFullPath();
+                    }
+                    case CONTINUE_PUBLISH -> {
+                        SafeUploadResult res = ctx.getFileUploadService().recoverContinuePublish(rec);
+                        doneMsg = "已完成续发：" + rec.targetFullPath() + "（" + res.toUserSummary() + "）";
+                    }
+                    case CONFIRM_COMPLETE_CLEAN_TEMP -> {
+                        ctx.getFileUploadService().recoverConfirmTargetComplete(rec, true);
+                        doneMsg = "已确认正式文件有效并清理临时文件：" + rec.targetFullPath();
+                    }
+                    case CONFIRM_COMPLETE_KEEP_TEMP -> {
+                        ctx.getFileUploadService().recoverConfirmTargetComplete(rec, false);
+                        doneMsg = "已确认正式文件有效并结束恢复标记：" + rec.targetFullPath();
+                    }
+                    default -> doneMsg = "恢复完成";
+                }
+                dirCache.remove(rec.remoteDirectory());
+                Platform.runLater(() -> {
+                    statusLabel.setText(doneMsg);
+                    UiDialogs.showInfo(getWindow(), "发布恢复完成", doneMsg, rec.targetFullPath());
+                    if (rec.remoteDirectory().equals(currentDir)) {
+                        navigateTo(currentDir, true);
+                    }
+                    scheduleHistoryRefresh();
+                });
+            } catch (SftpException ex) {
+                Platform.runLater(() -> UiDialogs.showError(getWindow(), "执行恢复失败", ex.getUserMessage(), ex.getTechnicalDetail()));
+            } catch (Exception ex) {
+                Platform.runLater(() -> UiDialogs.showError(getWindow(), "执行恢复失败", ex.getMessage(), ex.toString()));
+            }
+        });
+    }
+
     private void reuploadSelectedHistory() {
-        UploadJobRecord rec = historyListView.getSelectionModel().getSelectedItem();
+        UploadJobRecord rec = getSelectedHistoryRecord();
         if (rec == null) return;
         try {
             UploadTask task = ctx.getFileUploadService().reuploadFromHistory(rec);
@@ -925,23 +1180,58 @@ public class FileUploadView extends VBox {
         }
     }
 
-    private void resumeSelectedHistory() {
-        UploadJobRecord rec = historyListView.getSelectionModel().getSelectedItem();
-        if (rec == null || !rec.hasLeftoverTempFile()) return;
-        boolean confirmed = UiDialogs.showConfirm(getWindow(),
-                "确认受控断点续传",
-                "尝试从残留临时文件续传 " + rec.finalName() + "？",
-                "残留临时文件：" + rec.tempRemotePath()
-                        + "\n\n安全规则：系统将核对服务器 ID、目标路径、源文件大小与修改时间。"
-                        + "若源文件已变更，将自动放弃旧临时文件并从头重新上传；续传完成后仍执行完整校验与安全替换。");
-        if (!confirmed) return;
+    private void uploadSelectedHistoryToCurrentServer() {
+        UploadJobRecord rec = getSelectedHistoryRecord();
+        if (rec == null) return;
+        if (!ctx.getServerConnectionService().isConnected()) {
+            UiDialogs.showError(getWindow(), "未连接", "请先连接目标服务器后再执行上传。", null);
+            return;
+        }
+        String currSrvName = ctx.getServerConnectionService().getActiveServer() == null
+                ? "当前服务器" : ctx.getServerConnectionService().getActiveServer().getName();
+        Optional<UiDialogs.CrossServerTarget> confirmed = UiDialogs.showCrossServerUploadConfirmDialog(
+                getWindow(), rec, currSrvName, currentDir);
+        if (confirmed.isEmpty()) return;
         try {
-            UploadTask task = ctx.getFileUploadService().resumeFromHistory(rec);
+            UiDialogs.CrossServerTarget target = confirmed.get();
+            UploadTask task = ctx.getFileUploadService().uploadHistoryFileToCurrentServer(
+                    rec, target.remoteDirectory(), target.fileName());
             if (!uploadItems.contains(task)) {
                 uploadItems.add(task);
             }
             switchRightPane(false);
-            statusLabel.setText("已启动受控续传任务：" + rec.finalName());
+            statusLabel.setText("已提交跨服务器上传到 [" + currSrvName + "]：" + task.getTargetFullPath());
+        } catch (SftpException ex) {
+            UiDialogs.showError(getWindow(), "上传失败", ex.getUserMessage(), ex.getTechnicalDetail());
+        } catch (Exception ex) {
+            UiDialogs.showError(getWindow(), "上传失败", ex.getMessage(), null);
+        }
+    }
+
+    private void resumeSelectedHistory(ResumeMode mode) {
+        UploadJobRecord rec = getSelectedHistoryRecord();
+        if (rec == null || !rec.hasLeftoverTempFile()) return;
+        if (mode == ResumeMode.SIZE_ONLY) {
+            if (!UiDialogs.confirmSizeOnlyResumeRisk(getWindow(), rec)) {
+                return;
+            }
+        } else {
+            boolean confirmed = UiDialogs.showConfirm(getWindow(),
+                    "确认安全续传（SHA-256 校验）",
+                    "从残留临时文件安全续传 " + rec.finalName() + "？",
+                    "残留临时文件：" + rec.tempRemotePath()
+                            + "\n校验方式：SHA-256 内容校验已开启（" + cachedServerSha256Cap.getDisplayName() + "）"
+                            + "\n\n安全规则：将核对服务器 ID、目标路径、源文件大小与修改时间，续传完成后必须通过完整 SHA-256 校验才允许发布。");
+            if (!confirmed) return;
+        }
+        try {
+            UploadTask task = ctx.getFileUploadService().resumeFromHistory(rec, mode);
+            if (!uploadItems.contains(task)) {
+                uploadItems.add(task);
+            }
+            switchRightPane(false);
+            statusLabel.setText("已启动" + (mode == ResumeMode.SHA256_VERIFIED ? "安全续传（SHA-256）" : "仅按大小续传")
+                    + "：" + rec.finalName());
         } catch (SftpException ex) {
             UiDialogs.showError(getWindow(), "无法启动续传", ex.getUserMessage(), ex.getTechnicalDetail());
         } catch (Exception ex) {
@@ -950,7 +1240,7 @@ public class FileUploadView extends VBox {
     }
 
     private void cleanupSelectedHistoryTemp() {
-        UploadJobRecord rec = historyListView.getSelectionModel().getSelectedItem();
+        UploadJobRecord rec = getSelectedHistoryRecord();
         if (rec == null || !rec.hasLeftoverTempFile()) return;
         boolean confirmed = UiDialogs.showConfirm(getWindow(),
                 "清理历史中断遗留临时文件",

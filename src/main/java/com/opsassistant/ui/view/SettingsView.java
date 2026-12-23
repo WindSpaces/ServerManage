@@ -6,6 +6,7 @@ import com.opsassistant.application.KnowledgeService;
 import com.opsassistant.domain.ai.AiProviderProfile;
 import com.opsassistant.domain.ai.AiProviderType;
 import com.opsassistant.domain.ai.AiTestResult;
+import com.opsassistant.domain.server.ConnectionState;
 import com.opsassistant.ui.component.EditorSubPanel;
 import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.UiDialogs;
@@ -83,6 +84,7 @@ public class SettingsView extends VBox {
     private final TextField timeoutField = new TextField("60");
     private final TextArea extraHeadersArea = new TextArea();
     private final Label testStatusLabel = new Label();
+    private final Button cleanupBackupsBtn = new Button("立即清理当前目录过期备份");
 
     private boolean updatingActiveCombos = false;
     private final AtomicLong refreshSeq = new AtomicLong(0);
@@ -118,6 +120,9 @@ public class SettingsView extends VBox {
         VBox dataCard = buildDataManagementCard();
 
         getChildren().addAll(pageTitle, activeModelCard, split, dataCard);
+        ctx.getServerConnectionService().addStateListener((srv, state) ->
+                Platform.runLater(() -> syncRemoteBackupControls(state)));
+        syncRemoteBackupControls(ctx.getServerConnectionService().getConnectionState());
         installDirtyTracking();
         refreshAll();
     }
@@ -463,7 +468,6 @@ public class SettingsView extends VBox {
         backupHint.setMinWidth(0);
         HBox.setHgrow(backupHint, Priority.ALWAYS);
 
-        Button cleanupBackupsBtn = new Button("立即清理当前目录过期备份");
         cleanupBackupsBtn.getStyleClass().add("secondary-button");
         cleanupBackupsBtn.setMinWidth(Region.USE_PREF_SIZE);
         cleanupBackupsBtn.setOnAction(e -> cleanupExpiredRemoteBackupsNow());
@@ -519,10 +523,15 @@ public class SettingsView extends VBox {
         purgeHistoryBtn.getStyleClass().add("secondary-button");
         purgeHistoryBtn.setMinWidth(Region.USE_PREF_SIZE);
         purgeHistoryBtn.setOnAction(e -> {
-            int deleted = ctx.getFileUploadService().purgeExpiredHistory();
-            UiDialogs.showInfo(getWindow(), "上传历史清理",
-                    deleted > 0 ? "已清理 " + deleted + " 条过期上传历史" : "没有超出保留天数的历史记录",
-                    "当前保留策略：" + ctx.getFileUploadService().getUploadHistoryRetentionDays() + " 天");
+            var res = ctx.getFileUploadService().purgeExpiredHistoryWithReport();
+            String header = res.deletedCount() > 0
+                    ? "已清理 " + res.deletedCount() + " 条过期普通上传历史"
+                    : "没有可清理的过期普通上传历史";
+            String detail = "当前保留策略：" + ctx.getFileUploadService().getUploadHistoryRetentionDays() + " 天"
+                    + (res.protectedPendingCount() > 0
+                    ? "\n受保护保留：" + res.protectedPendingCount() + " 条（仍关联未决发布恢复或远程残留 .part 临时文件，恢复/清理完成后才会进入过期计算）"
+                    : "");
+            UiDialogs.showInfo(getWindow(), "上传历史清理", header, detail);
         });
 
         Label dirExclLbl = new Label("目录默认排除：");
@@ -555,12 +564,25 @@ public class SettingsView extends VBox {
         return card;
     }
 
+    private void syncRemoteBackupControls(ConnectionState state) {
+        boolean operational = state != null && state.isOperational() && ctx.getServerConnectionService().isConnected();
+        cleanupBackupsBtn.setDisable(!operational);
+        if (operational) {
+            cleanupBackupsBtn.setTooltip(new Tooltip("清理当前连接服务器目录中超出保留天数的本应用备份（未决恢复备份受保护跳过）"));
+        } else {
+            String stateName = state == null ? "未连接" : state.getDisplayName();
+            cleanupBackupsBtn.setTooltip(new Tooltip(
+                    "当前未连接服务器（" + stateName + "），远程备份清理已禁用，请先前往“服务器”页面建立连接"));
+        }
+    }
+
     private void cleanupExpiredRemoteBackupsNow() {
         if (!ctx.getServerConnectionService().isConnected()) {
             UiDialogs.showError(getWindow(), "未连接服务器", "请先连接服务器后再清理远程目录中的过期备份文件。", null);
             return;
         }
-        String remoteDir = ctx.getServerConnectionService().getCurrentRemoteDir();
+        String rawDir = ctx.getServerConnectionService().getCurrentRemoteDir();
+        String remoteDir = (rawDir == null || rawDir.isBlank()) ? "/" : rawDir.trim();
         int days = ctx.getFileUploadService().getBackupRetentionDays();
         boolean confirmed = UiDialogs.showConfirm(getWindow(),
                 "清理过期备份文件",

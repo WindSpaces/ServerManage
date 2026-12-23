@@ -42,7 +42,8 @@ public record RagAnswer(
 
     public boolean hasCitationFailure() {
         return citationValidation.status() == CitationValidationStatus.INVALID_REFERENCE
-                || citationValidation.status() == CitationValidationStatus.NO_CITATIONS;
+                || citationValidation.status() == CitationValidationStatus.NO_CITATIONS
+                || citationValidation.status() == CitationValidationStatus.INCOMPLETE_CITATIONS;
     }
 
     public boolean canSaveAsVerified() {

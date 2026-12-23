@@ -30,6 +30,12 @@ public class UploadTask {
     private volatile boolean resumedFromTemp;
     private volatile String resumeCandidateTempPath;
     private volatile String resumedSourceJobId;
+    private volatile ResumeMode resumeMode;
+    private volatile PublishPhase publishPhase = PublishPhase.NONE;
+    private volatile boolean targetExistedBeforePublish;
+    private volatile boolean recoveryRequired;
+    private volatile String recoveryReason;
+    private volatile Instant recoveryUpdatedAt;
     private volatile String resultSummary = "";
     private volatile Instant startedAt;
     private volatile Instant finishedAt;
@@ -137,6 +143,28 @@ public class UploadTask {
     public String getResumedSourceJobId() { return resumedSourceJobId; }
     public void setResumedSourceJobId(String resumedSourceJobId) { this.resumedSourceJobId = resumedSourceJobId; }
 
+    public ResumeMode getResumeMode() { return resumeMode; }
+    public void setResumeMode(ResumeMode resumeMode) { this.resumeMode = resumeMode; }
+
+    public PublishPhase getPublishPhase() { return publishPhase; }
+    public void setPublishPhase(PublishPhase publishPhase) {
+        this.publishPhase = publishPhase == null ? PublishPhase.NONE : publishPhase;
+    }
+
+    public boolean isTargetExistedBeforePublish() { return targetExistedBeforePublish; }
+    public void setTargetExistedBeforePublish(boolean targetExistedBeforePublish) {
+        this.targetExistedBeforePublish = targetExistedBeforePublish;
+    }
+
+    public boolean isRecoveryRequired() { return recoveryRequired; }
+    public void setRecoveryRequired(boolean recoveryRequired) { this.recoveryRequired = recoveryRequired; }
+
+    public String getRecoveryReason() { return recoveryReason; }
+    public void setRecoveryReason(String recoveryReason) { this.recoveryReason = recoveryReason; }
+
+    public Instant getRecoveryUpdatedAt() { return recoveryUpdatedAt; }
+    public void setRecoveryUpdatedAt(Instant recoveryUpdatedAt) { this.recoveryUpdatedAt = recoveryUpdatedAt; }
+
     public String getResultSummary() { return resultSummary; }
     public void setResultSummary(String resultSummary) { this.resultSummary = resultSummary == null ? "" : resultSummary; }
 
@@ -171,6 +199,11 @@ public class UploadTask {
         this.originalFileSafety = OriginalFileSafety.NOT_APPLICABLE;
         this.published = false;
         this.resumedFromTemp = false;
+        this.publishPhase = PublishPhase.NONE;
+        this.targetExistedBeforePublish = false;
+        this.recoveryRequired = false;
+        this.recoveryReason = null;
+        this.recoveryUpdatedAt = null;
         this.resultSummary = "";
         this.startedAt = null;
         this.finishedAt = null;
@@ -199,7 +232,13 @@ public class UploadTask {
                 createdAt,
                 startedAt,
                 finishedAt,
-                (errorSummary != null && !errorSummary.isBlank()) ? errorSummary : resultSummary
+                (errorSummary != null && !errorSummary.isBlank()) ? errorSummary : resultSummary,
+                publishPhase,
+                targetExistedBeforePublish,
+                getTargetFullPath(),
+                recoveryRequired,
+                recoveryReason,
+                recoveryUpdatedAt
         );
     }
 }

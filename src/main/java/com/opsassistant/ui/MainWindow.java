@@ -95,9 +95,10 @@ public class MainWindow extends StackPane {
                     switchTo("knowledge");
                     knowledgeBaseView.openEntryById(entryId);
                 },
-                (question, answerMd, validationNote, requireDraftOnly) -> {
+                (question, answerMd, validationNote, requireDraftOnly, citationCount) -> {
                     switchTo("knowledge");
-                    knowledgeBaseView.startPrefilledFromAi(question, answerMd, validationNote, requireDraftOnly);
+                    knowledgeBaseView.startPrefilledFromAi(
+                            question, answerMd, validationNote, requireDraftOnly, citationCount);
                 });
         this.serversView = new ServersView(ctx, () -> {
             fileUploadView.onServerConnected();
