@@ -45,6 +45,7 @@ public class FaultInjectingSftpHarness implements AutoCloseable {
 
     private final AtomicLong truncateTempOnCloseToBytes = new AtomicLong(-1L);
     private final AtomicReference<String> failRenameIntoTargetName = new AtomicReference<>(null);
+    private final AtomicReference<String> disconnectOnRenameIntoTargetName = new AtomicReference<>(null);
     private final AtomicReference<String> failMkdirForName = new AtomicReference<>(null);
     private final AtomicReference<Function<String, String>> execCommandHandler = new AtomicReference<>(null);
     private final AtomicInteger tempFilesOpenedCount = new AtomicInteger(0);
@@ -104,11 +105,18 @@ public class FaultInjectingSftpHarness implements AutoCloseable {
             @Override
             public void moving(ServerSession session, Path srcPath, Path dstPath, Collection<CopyOption> opts)
                     throws IOException {
-                String blockedTarget = failRenameIntoTargetName.get();
-                if (blockedTarget != null && srcPath != null && dstPath != null) {
+                if (srcPath != null && dstPath != null) {
                     String srcName = srcPath.getFileName() == null ? "" : srcPath.getFileName().toString();
                     String dstName = dstPath.getFileName() == null ? "" : dstPath.getFileName().toString();
-                    if (srcName.startsWith(".servermanage-upload-") && blockedTarget.equals(dstName)) {
+                    String disconnectTarget = disconnectOnRenameIntoTargetName.get();
+                    if (disconnectTarget != null && srcName.startsWith(".servermanage-upload-")
+                            && disconnectTarget.equals(dstName)) {
+                        session.close(true);
+                        throw new IOException("Injected disconnect during publish rename for " + dstName);
+                    }
+                    String blockedTarget = failRenameIntoTargetName.get();
+                    if (blockedTarget != null && srcName.startsWith(".servermanage-upload-")
+                            && blockedTarget.equals(dstName)) {
                         throw new IOException("Injected publish rename failure for " + dstName);
                     }
                 }
@@ -177,9 +185,14 @@ public class FaultInjectingSftpHarness implements AutoCloseable {
         readAccumulator.set(0L);
         truncateTempOnCloseToBytes.set(-1L);
         failRenameIntoTargetName.set(null);
+        disconnectOnRenameIntoTargetName.set(null);
         failMkdirForName.set(null);
         execCommandHandler.set(null);
         tempFilesOpenedCount.set(0);
+    }
+
+    public void injectDisconnectDuringPublishRenameTo(String targetFileName) {
+        disconnectOnRenameIntoTargetName.set(targetFileName);
     }
 
     public void injectFailMkdirForName(String dirName) {
@@ -214,6 +227,6 @@ public class FaultInjectingSftpHarness implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        sshServer.stop(true);
+        EmbeddedSshdLifecycle.stopGracefully(sshServer);
     }
 }

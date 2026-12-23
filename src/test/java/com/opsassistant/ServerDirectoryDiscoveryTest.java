@@ -14,6 +14,7 @@ import com.opsassistant.domain.server.AuthType;
 import com.opsassistant.domain.server.HostKeyInfo;
 import com.opsassistant.domain.server.ServerProfile;
 import com.opsassistant.infrastructure.sftp.HostKeyPromptCallback;
+import com.opsassistant.support.EmbeddedSshdLifecycle;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory;
 import org.apache.sshd.server.SshServer;
@@ -98,7 +99,7 @@ class ServerDirectoryDiscoveryTest {
     @AfterEach
     void tearDown() throws Exception {
         if (ctx != null) ctx.shutdown();
-        if (sshServer != null) sshServer.stop(true);
+        EmbeddedSshdLifecycle.stopGracefully(sshServer);
         if (mockAiServer != null) mockAiServer.stop(0);
     }
 

@@ -8,6 +8,7 @@ import com.opsassistant.domain.server.ServerMetricsSnapshot;
 import com.opsassistant.domain.server.ServerProfile;
 import com.opsassistant.infrastructure.sftp.HostKeyPromptCallback;
 import com.opsassistant.infrastructure.sftp.LinuxServerMetricsParser;
+import com.opsassistant.support.EmbeddedSshdLifecycle;
 import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory;
 import org.apache.sshd.server.Environment;
 import org.apache.sshd.server.ExitCallback;
@@ -45,7 +46,7 @@ class ServerMetricsMonitorTest {
     @AfterEach
     void tearDown() throws Exception {
         if (ctx != null) ctx.shutdown();
-        if (sshServer != null) sshServer.stop(true);
+        EmbeddedSshdLifecycle.stopGracefully(sshServer);
     }
 
     @Test

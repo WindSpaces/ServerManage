@@ -33,16 +33,34 @@ Write-Host "  OK: Java 21+ 检测通过" -ForegroundColor Green
 Push-Location $projectRoot
 try {
     if (-not $SkipMavenTests) {
-        Write-Host "`n[2/4] 运行完整自动化测试套件 (mvn test)..." -ForegroundColor Yellow
+        Write-Host "`n[2/4] 运行完整自动化测试套件 (mvn test) 并扫描未捕获异常..." -ForegroundColor Yellow
+        $mvnLog = Join-Path $env:TEMP ("ServerManageMvnTest_" + [guid]::NewGuid().ToString("N") + ".log")
         $prevPref2 = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        mvn test
+        & mvn test 2>&1 | Tee-Object -FilePath $mvnLog
         $mvnExit = $LASTEXITCODE
         $ErrorActionPreference = $prevPref2
-        if ($mvnExit -ne 0) {
-            throw "验收失败：mvn test 未全部通过 (exit=$mvnExit)"
+        try {
+            if ($mvnExit -ne 0) {
+                throw "验收失败：mvn test 未全部通过 (exit=$mvnExit)"
+            }
+            $badPattern = "Exception in thread|OutOfMemoryError|StackOverflowError"
+            $mvnHits = Select-String -Path $mvnLog -Pattern $badPattern -ErrorAction SilentlyContinue
+            if ($mvnHits) {
+                throw "验收失败：mvn test 输出检测到未捕获线程异常或严重 JVM 错误：`n$($mvnHits -join "`n")"
+            }
+            $surefireDir = Join-Path $projectRoot "target\surefire-reports"
+            if (Test-Path $surefireDir) {
+                $reportHits = Get-ChildItem -Path $surefireDir -Filter "*.txt" -File |
+                    Select-String -Pattern $badPattern -ErrorAction SilentlyContinue
+                if ($reportHits) {
+                    throw "验收失败：surefire 报告中检测到未捕获异常：`n$($reportHits -join "`n")"
+                }
+            }
+            Write-Host "  OK: 全部自动化测试通过，零未捕获线程异常" -ForegroundColor Green
+        } finally {
+            Remove-Item -Path $mvnLog -Force -ErrorAction SilentlyContinue
         }
-        Write-Host "  OK: 全部自动化测试通过" -ForegroundColor Green
     } else {
         Write-Host "`n[2/4] 跳过 Maven 测试 (-SkipMavenTests)" -ForegroundColor DarkGray
     }
