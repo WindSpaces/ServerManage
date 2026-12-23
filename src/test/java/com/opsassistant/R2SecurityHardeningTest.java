@@ -616,7 +616,7 @@ class R2SecurityHardeningTest {
                 assertEquals("wal_value_123", rs.getString(1), "Backup must contain WAL data");
             }
         }
-        assertEquals(3, readSchemaVersion(walDb), "Upgraded live DB should reach V3");
+        assertEquals(4, readSchemaVersion(walDb), "Upgraded live DB should reach V4");
 
         // --- B. Backup target path collision with an existing directory -> MUST abort without changing schema ---
         Path collisionDir = tempDir.resolve("collision-mig-test");

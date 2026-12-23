@@ -450,7 +450,7 @@ class P2UploadCapabilitiesTest {
                  Statement stmt = conn.createStatement();
                  ResultSet rs = stmt.executeQuery("SELECT MAX(version) FROM schema_version")) {
                 assertTrue(rs.next());
-                assertEquals(3, rs.getInt(1));
+                assertEquals(4, rs.getInt(1));
             }
         } finally {
             upgraded.shutdown();
