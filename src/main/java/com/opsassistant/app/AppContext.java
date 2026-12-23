@@ -5,11 +5,13 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.opsassistant.application.AiProviderService;
 import com.opsassistant.application.FileDownloadService;
 import com.opsassistant.application.FileUploadService;
+import com.opsassistant.application.KnowledgeBackupService;
 import com.opsassistant.application.KnowledgeService;
 import com.opsassistant.application.RagService;
 import com.opsassistant.application.ServerConnectionService;
 import com.opsassistant.application.ServerDirectoryDiscoveryService;
 import com.opsassistant.application.ServerMetricsMonitorService;
+import com.opsassistant.application.UpgradeTaskService;
 import com.opsassistant.application.WallpaperService;
 import com.opsassistant.infrastructure.ai.AiClient;
 import com.opsassistant.infrastructure.ai.OpenAiCompatibleAiClient;
@@ -18,7 +20,10 @@ import com.opsassistant.infrastructure.persistence.AiProviderRepository;
 import com.opsassistant.infrastructure.persistence.AppSettingRepository;
 import com.opsassistant.infrastructure.persistence.DatabaseManager;
 import com.opsassistant.infrastructure.persistence.KnowledgeRepository;
+import com.opsassistant.infrastructure.persistence.KnowledgeRevisionRepository;
+import com.opsassistant.infrastructure.persistence.RagFeedbackRepository;
 import com.opsassistant.infrastructure.persistence.ServerProfileRepository;
+import com.opsassistant.infrastructure.persistence.UpgradeTaskRepository;
 import com.opsassistant.infrastructure.persistence.UploadJobRepository;
 import com.opsassistant.infrastructure.rag.ChineseKeywordScorer;
 import com.opsassistant.infrastructure.rag.MarkdownChunker;
@@ -39,6 +44,9 @@ public class AppContext {
     private final ServerProfileRepository serverProfileRepository;
     private final AiProviderRepository aiProviderRepository;
     private final KnowledgeRepository knowledgeRepository;
+    private final KnowledgeRevisionRepository knowledgeRevisionRepository;
+    private final UpgradeTaskRepository upgradeTaskRepository;
+    private final RagFeedbackRepository ragFeedbackRepository;
     private final AppSettingRepository appSettingRepository;
     private final UploadJobRepository uploadJobRepository;
     private final AiClient aiClient;
@@ -48,6 +56,8 @@ public class AppContext {
     private final FileDownloadService fileDownloadService;
     private final AiProviderService aiProviderService;
     private final KnowledgeService knowledgeService;
+    private final KnowledgeBackupService knowledgeBackupService;
+    private final UpgradeTaskService upgradeTaskService;
     private final RagService ragService;
     private final ServerDirectoryDiscoveryService serverDirectoryDiscoveryService;
     private final WallpaperService wallpaperService;
@@ -65,6 +75,9 @@ public class AppContext {
         this.serverProfileRepository = new ServerProfileRepository(databaseManager);
         this.aiProviderRepository = new AiProviderRepository(databaseManager, objectMapper);
         this.knowledgeRepository = new KnowledgeRepository(databaseManager, objectMapper);
+        this.knowledgeRevisionRepository = new KnowledgeRevisionRepository(databaseManager, objectMapper);
+        this.upgradeTaskRepository = new UpgradeTaskRepository(databaseManager, objectMapper);
+        this.ragFeedbackRepository = new RagFeedbackRepository(databaseManager);
         this.appSettingRepository = new AppSettingRepository(databaseManager);
         this.uploadJobRepository = new UploadJobRepository(databaseManager);
 
@@ -78,10 +91,15 @@ public class AppContext {
                 aiProviderRepository, appSettingRepository, secretStore, aiClient);
         this.aiProviderService.ensureDefaultPresetsIfEmpty();
 
+        MarkdownChunker chunker = new MarkdownChunker();
         this.knowledgeService = new KnowledgeService(
-                knowledgeRepository, aiProviderService, aiClient, new MarkdownChunker());
+                knowledgeRepository, knowledgeRevisionRepository, aiProviderService, aiClient, chunker);
+        this.knowledgeBackupService = new KnowledgeBackupService(
+                databaseManager, knowledgeRepository, knowledgeRevisionRepository, appSettingRepository, chunker, objectMapper);
+        this.upgradeTaskService = new UpgradeTaskService(
+                upgradeTaskRepository, knowledgeRepository, knowledgeService, uploadJobRepository);
         this.ragService = new RagService(
-                knowledgeRepository, aiProviderService, aiClient, new ChineseKeywordScorer());
+                knowledgeRepository, ragFeedbackRepository, aiProviderService, aiClient, new ChineseKeywordScorer());
         this.serverDirectoryDiscoveryService = new ServerDirectoryDiscoveryService(
                 serverConnectionService, aiProviderService, aiClient, knowledgeService);
         this.wallpaperService = new WallpaperService(appSettingRepository, objectMapper, dataDir);
@@ -106,7 +124,10 @@ public class AppContext {
     public FileDownloadService getFileDownloadService() { return fileDownloadService; }
     public AiProviderService getAiProviderService() { return aiProviderService; }
     public KnowledgeService getKnowledgeService() { return knowledgeService; }
+    public KnowledgeBackupService getKnowledgeBackupService() { return knowledgeBackupService; }
+    public UpgradeTaskService getUpgradeTaskService() { return upgradeTaskService; }
     public RagService getRagService() { return ragService; }
+    public RagFeedbackRepository getRagFeedbackRepository() { return ragFeedbackRepository; }
     public ServerDirectoryDiscoveryService getServerDirectoryDiscoveryService() { return serverDirectoryDiscoveryService; }
     public WallpaperService getWallpaperService() { return wallpaperService; }
     public ChromeAppLauncher getChromeAppLauncher() { return chromeAppLauncher; }

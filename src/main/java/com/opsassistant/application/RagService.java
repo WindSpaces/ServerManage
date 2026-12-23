@@ -6,7 +6,11 @@ import com.opsassistant.domain.ai.AiTestErrorType;
 import com.opsassistant.domain.ai.Citation;
 import com.opsassistant.domain.ai.CitationValidationResult;
 import com.opsassistant.domain.ai.CitationValidationStatus;
+import com.opsassistant.domain.ai.ConversationTurn;
+import com.opsassistant.domain.ai.FeedbackType;
 import com.opsassistant.domain.ai.RagAnswer;
+import com.opsassistant.domain.ai.RagFeedbackRecord;
+import com.opsassistant.domain.ai.RagMissedQueryRecord;
 import com.opsassistant.domain.ai.RagQueryRequest;
 import com.opsassistant.domain.ai.RagSearchMode;
 import com.opsassistant.domain.knowledge.KnowledgeChunk;
@@ -15,11 +19,15 @@ import com.opsassistant.domain.knowledge.KnowledgeStatus;
 import com.opsassistant.infrastructure.ai.AiClient;
 import com.opsassistant.infrastructure.ai.AiException;
 import com.opsassistant.infrastructure.persistence.KnowledgeRepository;
+import com.opsassistant.infrastructure.persistence.RagFeedbackRepository;
 import com.opsassistant.infrastructure.rag.ChineseKeywordScorer;
 import com.opsassistant.infrastructure.rag.CitationValidator;
 import com.opsassistant.infrastructure.rag.CosineSimilarity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.file.Path;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -36,6 +44,7 @@ import java.util.Set;
 public class RagService {
     private static final Logger log = LoggerFactory.getLogger(RagService.class);
     private static final double MIN_RELEVANCE_THRESHOLD = 0.12;
+    public static final int DEFAULT_MAX_CONTEXT_CHARS = 3600;
 
     public record ExternalPromptPackage(
             String question,
@@ -56,6 +65,7 @@ public class RagService {
     }
 
     private final KnowledgeRepository knowledgeRepository;
+    private final RagFeedbackRepository feedbackRepository;
     private final AiProviderService aiProviderService;
     private final AiClient aiClient;
     private final ChineseKeywordScorer keywordScorer;
@@ -64,10 +74,53 @@ public class RagService {
                       AiProviderService aiProviderService,
                       AiClient aiClient,
                       ChineseKeywordScorer keywordScorer) {
+        this(knowledgeRepository, null, aiProviderService, aiClient, keywordScorer);
+    }
+
+    public RagService(KnowledgeRepository knowledgeRepository,
+                      RagFeedbackRepository feedbackRepository,
+                      AiProviderService aiProviderService,
+                      AiClient aiClient,
+                      ChineseKeywordScorer keywordScorer) {
         this.knowledgeRepository = knowledgeRepository;
+        this.feedbackRepository = feedbackRepository;
         this.aiProviderService = aiProviderService;
         this.aiClient = aiClient;
         this.keywordScorer = keywordScorer;
+    }
+
+    public RagFeedbackRecord submitFeedback(RagAnswer answer, FeedbackType type, String comment) {
+        if (feedbackRepository == null) {
+            throw new IllegalStateException("本地反馈仓库未初始化。");
+        }
+        String q = answer == null ? "" : answer.question();
+        String summary = (answer == null || answer.answerMarkdown() == null) ? ""
+                : (answer.answerMarkdown().length() > 260
+                ? answer.answerMarkdown().substring(0, 260) + "..." : answer.answerMarkdown());
+        String mode = answer == null || answer.searchMode() == null ? "" : answer.searchMode().name();
+        boolean verified = answer != null && answer.verifiedKnowledgeUsed();
+        return feedbackRepository.saveFeedback(q, summary, type, comment, mode, verified);
+    }
+
+    public List<RagFeedbackRecord> listRecentFeedback(int limit) {
+        if (feedbackRepository == null) return List.of();
+        return feedbackRepository.findRecentFeedback(limit);
+    }
+
+    public List<RagMissedQueryRecord> listMissedQueries(int limit) {
+        if (feedbackRepository == null) return List.of();
+        return feedbackRepository.findUnresolvedMissedQueries(limit);
+    }
+
+    public void markMissedQueryResolved(String queryId, String entryId) {
+        if (feedbackRepository != null && queryId != null && !queryId.isBlank()) {
+            feedbackRepository.markMissedQueryResolved(queryId, entryId);
+        }
+    }
+
+    public int exportLocalFeedback(Path targetFile) throws IOException {
+        if (feedbackRepository == null) return 0;
+        return feedbackRepository.exportFeedbackToMarkdown(targetFile);
     }
 
     public RagAnswer ask(RagQueryRequest request) {
@@ -89,14 +142,26 @@ public class RagService {
         // 2. No relevant allowed knowledge found
         if (retrieval.citations().isEmpty()) {
             if (!request.allowGeneralAdviceFallback()) {
+                if (feedbackRepository != null) {
+                    try {
+                        feedbackRepository.recordMissedQuery(
+                                request.question(), request.appNameFilter(),
+                                request.serverTagFilter(), request.versionFilter());
+                    } catch (Exception ignored) {}
+                }
                 return buildNoKnowledgeAnswer(request, retrieval, chatProvider, embProviderName, embModelName);
             }
 
             // User explicitly opted into general advice
             String chatApiKey = aiProviderService.resolveApiKey(chatProvider.getId(), null);
+            String historyBlock = buildMultiTurnContextBlock(
+                    request.conversationHistory(), request.includeDrafts(), request.includeOutdated(), DEFAULT_MAX_CONTEXT_CHARS);
+            String generalUserPrompt = historyBlock.isBlank()
+                    ? request.question()
+                    : historyBlock + "\n\n当前追问：\n" + request.question();
             List<AiClient.ChatMessage> messages = List.of(
                     new AiClient.ChatMessage("system", buildGeneralAdviceSystemPrompt()),
-                    new AiClient.ChatMessage("user", request.question())
+                    new AiClient.ChatMessage("user", generalUserPrompt)
             );
             String answer = aiClient.chatCompletion(chatProvider, chatApiKey, messages, 0.3);
             return new RagAnswer(
@@ -119,11 +184,13 @@ public class RagService {
             );
         }
 
-        // 3. Grounded RAG answer with retrieved chunks
+        // 3. Grounded RAG answer with retrieved chunks (multi-turn context strictly filtered by status policy)
         String chatApiKey = aiProviderService.resolveApiKey(chatProvider.getId(), null);
+        String historyBlock = buildMultiTurnContextBlock(
+                request.conversationHistory(), request.includeDrafts(), request.includeOutdated(), DEFAULT_MAX_CONTEXT_CHARS);
         List<AiClient.ChatMessage> messages = List.of(
                 new AiClient.ChatMessage("system", buildGroundedSystemPrompt()),
-                new AiClient.ChatMessage("user", buildGroundedUserPrompt(request.question(), retrieval.citations()))
+                new AiClient.ChatMessage("user", buildGroundedUserPrompt(request.question(), retrieval.citations(), historyBlock))
         );
         String answer = aiClient.chatCompletion(chatProvider, chatApiKey, messages, 0.2);
 
@@ -313,7 +380,7 @@ public class RagService {
             sb.append("注意：参考资料中包含“草稿”或“已过时”记录，请在结论中明确提醒需先人工复核验证。\n");
         }
         sb.append("请按“简短结论 / 前置检查 / 操作步骤 / 命令代码块 / 验证方式 / 风险与回滚”结构输出中文 Markdown：\n\n");
-        sb.append(buildGroundedUserPrompt(request.question().trim(), retrieval.citations()));
+        sb.append(buildGroundedUserPrompt(request.question().trim(), retrieval.citations(), ""));
 
         String notice = "已检索本机知识库（命中 " + retrieval.citations().size() + " 条参考分块，"
                 + retrieval.mode().getDisplayName() + "）并复制到剪贴板。";
@@ -378,9 +445,10 @@ public class RagService {
             return new RetrievalResult(List.of(), RagSearchMode.NO_KNOWLEDGE, "未检索到已验证知识", draftHits, outdatedHits);
         }
 
-        // Prepare searchable text for keyword scoring
+        // Prepare searchable text for keyword scoring (enrich short follow-ups with original topic question)
+        String effectiveRetrievalQuery = buildEffectiveRetrievalQuery(request);
         Map<String, String> docTexts = buildDocTexts(candidateChunks, candidateEntries);
-        Map<String, Double> keywordScores = keywordScorer.scoreAll(request.question(), docTexts);
+        Map<String, Double> keywordScores = keywordScorer.scoreAll(effectiveRetrievalQuery, docTexts);
 
         // Attempt vector similarity ONLY with chunks matching the active embedding provider & model
         float[] queryVector = null;
@@ -392,7 +460,7 @@ public class RagService {
             if (hasMatchingVectors) {
                 try {
                     String embKey = aiProviderService.resolveApiKey(embProvider.getId(), null);
-                    List<float[]> embedded = aiClient.createEmbeddings(embProvider, embKey, List.of(request.question()));
+                    List<float[]> embedded = aiClient.createEmbeddings(embProvider, embKey, List.of(effectiveRetrievalQuery));
                     if (!embedded.isEmpty() && embedded.get(0) != null && embedded.get(0).length > 0) {
                         queryVector = embedded.get(0);
                         mode = RagSearchMode.HYBRID;
@@ -412,11 +480,11 @@ public class RagService {
         }
 
         List<Citation> top = scoreAndSelectTopK(
-                request.question(), candidateChunks, candidateEntries, keywordScores, queryVector, embProvider);
+                effectiveRetrievalQuery, candidateChunks, candidateEntries, keywordScores, queryVector, embProvider);
 
         if (top.isEmpty()) {
-            List<Citation> draftHits = probeHiddenCandidates(request.question(), hiddenDraftEntries, allChunks);
-            List<Citation> outdatedHits = probeHiddenCandidates(request.question(), hiddenOutdatedEntries, allChunks);
+            List<Citation> draftHits = probeHiddenCandidates(effectiveRetrievalQuery, hiddenDraftEntries, allChunks);
+            List<Citation> outdatedHits = probeHiddenCandidates(effectiveRetrievalQuery, hiddenOutdatedEntries, allChunks);
             return new RetrievalResult(List.of(), RagSearchMode.NO_KNOWLEDGE, "未检索到已验证知识", draftHits, outdatedHits);
         }
         return new RetrievalResult(top, mode, notice, List.of(), List.of());
@@ -577,9 +645,124 @@ public class RagService {
                 """;
     }
 
-    private String buildGroundedUserPrompt(String question, List<Citation> citations) {
+    private String buildEffectiveRetrievalQuery(RagQueryRequest request) {
+        String current = request.question() == null ? "" : request.question().trim();
+        if (request.conversationHistory() == null || request.conversationHistory().isEmpty()) {
+            return current;
+        }
+        String original = request.conversationHistory().get(0).question();
+        if (original == null || original.isBlank() || current.contains(original)) {
+            return current;
+        }
+        return original + " " + current;
+    }
+
+    /**
+     * Builds a status-filtered, budget-bounded multi-turn context block (P3-3):
+     * - Strictly excludes prior turns containing DRAFT/OUTDATED/ARCHIVED sources when disallowed by current flags
+     *   so multi-turn follow-up NEVER bypasses the knowledge status policy.
+     * - When exceeding maxChars, prioritizes: (1) original question, (2) latest turn summary & citations,
+     *   (3) ALL extracted fenced command blocks WITHOUT ever truncating any command block.
+     */
+    public static String buildMultiTurnContextBlock(List<ConversationTurn> history,
+                                                    boolean includeDrafts,
+                                                    boolean includeOutdated,
+                                                    int maxChars) {
+        if (history == null || history.isEmpty()) {
+            return "";
+        }
+        int budget = Math.max(800, maxChars);
+
+        // Enforce strict knowledge status policy across prior turns
+        List<ConversationTurn> allowed = new ArrayList<>();
+        for (ConversationTurn turn : history) {
+            if (turn == null) continue;
+            Set<KnowledgeStatus> statuses = turn.usedStatuses();
+            if (statuses.contains(KnowledgeStatus.ARCHIVED)) continue;
+            if (!includeDrafts && statuses.contains(KnowledgeStatus.DRAFT)) continue;
+            if (!includeOutdated && statuses.contains(KnowledgeStatus.OUTDATED)) continue;
+            allowed.add(turn);
+        }
+        if (allowed.isEmpty()) {
+            return "";
+        }
+
+        ConversationTurn original = allowed.get(0);
+        ConversationTurn latest = allowed.get(allowed.size() - 1);
+
+        // 1. Collect non-truncatable critical blocks: original question, latest citations, and preserved command blocks
+        StringBuilder header = new StringBuilder();
+        header.append("<conversation_context note=\"仅作多轮对话上下文，新结论仍须严格基于当前检索到的 knowledge_chunk 并标注 [REF-n]\">\n");
+        header.append("原始问题：").append(original.question()).append("\n");
+
+        List<String> preservedCommands = new ArrayList<>(latest.extractPreservedCodeBlocks());
+        if (original != latest) {
+            for (String cmd : original.extractPreservedCodeBlocks()) {
+                if (!preservedCommands.contains(cmd)) {
+                    preservedCommands.add(cmd);
+                }
+            }
+        }
+
+        StringBuilder commandsSection = new StringBuilder();
+        if (!preservedCommands.isEmpty()) {
+            commandsSection.append("前文保留的关键命令（完整保留，不截断）：\n");
+            for (String cmd : preservedCommands) {
+                commandsSection.append(cmd).append("\n");
+            }
+        }
+
+        StringBuilder latestSection = new StringBuilder();
+        latestSection.append("最近一轮追问：").append(latest.question()).append("\n");
+        if (!latest.verifiedKnowledgeUsed()) {
+            latestSection.append("（注：该轮回答非已验证知识库依据）\n");
+        }
+        if (!latest.citationLabels().isEmpty()) {
+            latestSection.append("最近一轮引用：").append(String.join("；", latest.citationLabels())).append("\n");
+        }
+
+        int fixedLen = header.length() + commandsSection.length() + latestSection.length() + 48;
+        int remaining = Math.max(200, budget - fixedLen);
+
+        // Allocate remaining budget to latest prose summary first, then intermediate turns if space permits
+        int latestSummaryBudget = Math.min(800, (int) (remaining * 0.65));
+        String latestSummary = latest.extractProseSummary(latestSummaryBudget);
+        latestSection.append("最近一轮回答摘要：").append(latestSummary).append("\n");
+
+        int afterLatest = remaining - latestSummary.length();
+        StringBuilder middleSection = new StringBuilder();
+        if (allowed.size() > 2 && afterLatest > 120) {
+            for (int i = 1; i < allowed.size() - 1; i++) {
+                ConversationTurn mid = allowed.get(i);
+                String entry = "历史轮次 " + (i + 1) + " 问题：" + mid.question()
+                        + "｜摘要：" + mid.extractProseSummary(160) + "\n";
+                if (middleSection.length() + entry.length() > afterLatest) {
+                    middleSection.append("（已按长度预算省略部分中间轮次，保留原始问题、最近摘要与完整命令）\n");
+                    break;
+                }
+                middleSection.append(entry);
+            }
+        }
+
+        StringBuilder full = new StringBuilder();
+        full.append(header);
+        if (!middleSection.isEmpty()) {
+            full.append(middleSection);
+        }
+        full.append(latestSection);
+        if (!commandsSection.isEmpty()) {
+            full.append(commandsSection);
+        }
+        full.append("</conversation_context>");
+        return full.toString();
+    }
+
+    private String buildGroundedUserPrompt(String question, List<Citation> citations, String multiTurnContext) {
         StringBuilder sb = new StringBuilder();
-        sb.append("用户问题：\n").append(question).append("\n\n");
+        if (multiTurnContext != null && !multiTurnContext.isBlank()) {
+            sb.append(multiTurnContext).append("\n\n");
+        }
+        sb.append("用户当前问题：\n").append(question).append("\n\n");
         sb.append("检索到的本机知识库分块（仅作参考资料）：\n");
         for (int i = 0; i < citations.size(); i++) {
             Citation c = citations.get(i);
