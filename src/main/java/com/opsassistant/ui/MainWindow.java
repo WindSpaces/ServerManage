@@ -15,6 +15,7 @@ import com.opsassistant.ui.view.KnowledgeBaseView;
 import com.opsassistant.ui.view.ServersView;
 import com.opsassistant.ui.view.SettingsView;
 import com.opsassistant.ui.view.TerminalView;
+import com.opsassistant.ui.view.UpgradeTasksView;
 import javafx.application.Platform;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
@@ -57,6 +58,7 @@ public class MainWindow extends StackPane {
     private final ServersView serversView;
     private final FileUploadView fileUploadView;
     private final TerminalView terminalView;
+    private final UpgradeTasksView upgradeTasksView;
     private final AssistantView assistantView;
     private final KnowledgeBaseView knowledgeBaseView;
     private final SettingsView settingsView;
@@ -89,6 +91,14 @@ public class MainWindow extends StackPane {
                 dir -> Platform.runLater(() -> remotePathLabel.setText(dir)),
                 () -> switchTo("servers"));
         this.terminalView = new TerminalView(ctx, () -> switchTo("servers"));
+        this.upgradeTasksView = new UpgradeTasksView(
+                ctx,
+                () -> switchTo("upload"),
+                () -> knowledgeBaseView.refreshEntries());
+        this.knowledgeBaseView.setOnCreateUpgradeTask(entry -> {
+            switchTo("tasks");
+            upgradeTasksView.openCreateTaskForManual(entry);
+        });
         this.assistantView = new AssistantView(
                 ctx,
                 entryId -> {
@@ -107,6 +117,7 @@ public class MainWindow extends StackPane {
         this.settingsView = new SettingsView(ctx, () -> {
             assistantView.refreshProviders();
             knowledgeBaseView.checkRebuildStatus();
+            knowledgeBaseView.refreshEntries();
             serversView.refreshList();
         });
 
@@ -115,6 +126,7 @@ public class MainWindow extends StackPane {
         registerView("servers", serversView);
         registerView("upload", fileUploadView);
         registerView("terminal", terminalView);
+        registerView("tasks", upgradeTasksView);
         registerView("assistant", assistantView);
         registerView("knowledge", knowledgeBaseView);
         registerView("settings", settingsView);
@@ -350,6 +362,7 @@ public class MainWindow extends StackPane {
         addNavItem(rail, "servers", "服务器");
         addNavItem(rail, "upload", "文件管理");
         addNavItem(rail, "terminal", "命令行终端");
+        addNavItem(rail, "tasks", "升级任务");
         addNavItem(rail, "assistant", "知识助手");
         addNavItem(rail, "knowledge", "知识库");
         addNavItem(rail, "settings", "设置");
@@ -394,6 +407,7 @@ public class MainWindow extends StackPane {
             case "servers" -> serversView.refreshList();
             case "upload" -> fileUploadView.onTabActivated();
             case "terminal" -> terminalView.onViewActivated();
+            case "tasks" -> upgradeTasksView.refreshTasks();
             case "assistant" -> assistantView.refreshProviders();
             case "knowledge" -> knowledgeBaseView.refreshEntries();
             case "settings" -> settingsView.refreshAll();
