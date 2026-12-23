@@ -4,6 +4,45 @@
 
 ---
 
+## [v1.4.1] - 2026-12-23
+
+> **安全闭环与交付稳定性里程碑（R2-REQ-001 ~ R2-REQ-010）**：补齐非原子覆盖发布中断后的持久化崩溃恢复、历史同服绑定与显式跨服上传、SHA-256 严格续传语义、关键章节缺失引用拦截与防绕过、未决恢复清理保护、强一致性 SQLite 迁移备份、知识库/设置页 UI 回归修复以及测试夹具零未捕获异常。
+
+### 🛡️ 安全与一致性门禁（P0 / P1）
+- **R2-REQ-001 可恢复的覆盖发布计划（`V3__recoverable_publish_plan.sql`）**：
+  - `upload_job` 扩展 `publish_phase`（`NONE` → `TEMP_WRITTEN` → `TEMP_VERIFIED` → `BACKUP_CREATING` → `BACKUP_READY` → `TARGET_REPLACING` → `COMPLETED` / `NEED_RECOVERY`）、`target_existed_before_publish`、`final_remote_path`、`recovery_required`、`recovery_reason`、`recovery_updated_at`。
+  - 动原文件前必须先成功落盘发布计划；SQLite 写入失败直接中止上传且不触碰原文件。
+  - 目标已存在且不保留备份时，仅在服务端支持真正原子覆盖时放行，否则直接拒绝无备份覆盖。
+  - 两次重命名之间断网或进程退出后，重启/重连自动识别并升级为 `NEED_RECOVERY`，提供覆盖 4 种远端实测状态的交互式恢复向导（默认推荐从备份恢复旧文件，支持人工核验后继续发布或确认完成），绝不由 AI 触发。
+- **R2-REQ-002 上传历史绑定服务器与显式跨服上传**：
+  - 历史记录“再次上传”强制核对 `server_id`，跨服务器或缺失服务器标识的旧记录默认阻止并给出明确指引。
+  - 新增独立 **`上传到当前服务器...`** 入口与双重目标确认弹窗（同时展示来源历史服务器、当前目标服务器与完整目标路径），走完整冲突检查且绝不改写原历史记录。
+- **R2-REQ-003 明确续传内容校验级别（`ResumeMode`）**：
+  - 引入显式 `ResumeMode`（`SHA256_VERIFIED` / `SIZE_ONLY`）与服务端 SHA-256 能力探测。
+  - 仅在开启 SHA-256 且服务端具备实际内容校验能力时启用 **`安全续传`**，并严格阻断校验不可用或远端片段损坏（即使总大小一致）的发布。
+  - 未启用 SHA-256 时默认禁用安全续传；用户显式选择 **`仅按大小续传`** 必须经过高风险确认框，并在历史与摘要中明确标注“仅校验总大小，不能证明内容一致”，绝不冒称安全续传。
+- **R2-REQ-004 引用完整性状态与防绕过校验**：
+  - `CitationValidationStatus` 新增 **`INCOMPLETE_CITATIONS`**；实质性关键操作章节（前置检查/操作步骤/验证方式/风险/回滚）在剥离代码块后若缺少有效 `[REF-n]` 且未显式声明为“通用建议（未经本机知识库验证）”，整份回答直接降级为 `INCOMPLETE_CITATIONS`（`verifiedKnowledgeUsed = false`，仅允许保存为草稿）。
+  - 知识库编辑器在保存来自 AI 的草稿时，若直接切换状态下拉框为“已验证”，会强制重新运行确定性 `CitationValidator` 校验，彻底阻止绕过校验。
+- **R2-REQ-005 未决恢复记录免于过期清理**：
+  - 历史过期清理自动跳过所有未决发布恢复或仍关联远端 `.part` 的记录，并返回「已清理数 + 受保护保留数」；远端过期备份清理同步跳过所有未决恢复备份路径。
+  - 上传历史顶部固定展示「需要处理」分组，不受 120 条普通历史上限和保留期影响。
+- **R2-REQ-006 强保证的 SQLite 迁移前一致性备份**：
+  - 升级 `SchemaMigrator` 与 `DatabaseBackupStrategy`：迁移前强制执行 WAL checkpoint → `VACUUM INTO` 同目录临时快照 → 独立只读连接核验 `PRAGMA integrity_check = ok` 与 `schema_version` 一致 → 原子改名；任何失败直接中止迁移，零 DDL 执行，原库完好无损。
+
+### 🎨 界面、测试与工程质量（P2）
+- **R2-REQ-007 知识库分栏布局修复**：为左右分栏设置最小宽度约束，固定 **`归档选中`** 与 **`删除选中`** 最小宽度为 `Region.USE_PREF_SIZE`（在 `1180×760` / `1260×800` 下不再压缩成 `…`），窄宽时自动将长快捷键提示折叠为紧凑 `⌨ 快捷键` Tooltip 徽章。
+- **R2-REQ-008 设置页连接态同步**：设置页 **`立即清理当前目录过期备份`** 订阅连接状态事件，未连接或探针检出断线时即时禁用并显示统一 Tooltip，重连后自动恢复。
+- **R2-REQ-009 嵌入式 SSHD 零未捕获异常与验收脚本升级**：新增 `EmbeddedSshdLifecycle` 先解绑关闭 `IoAcceptor` 再优雅停止 `SshServer`，彻底消除 Windows NIO2 关闭竞态产生的 `Exception in thread`；`scripts/verify-release.ps1` 升级为同步扫描 Maven 输出与 surefire 报告中的未捕获异常与严重 JVM 错误。
+
+### 🧪 验证与数据迁移说明
+- 新增 `R2SecurityHardeningTest`（10 项全链路安全与故障恢复测试），全量 **63 / 63 项自动化测试全部通过**，测试输出与 surefire 报告 **零未捕获线程异常**。
+- **V2 → V3（或 V1 → V3）数据库迁移与回滚说明**：
+  - 从 `v1.4.0`（V2）升级到 `v1.4.1`（V3）前，自动生成并校验一致快照 `%LOCALAPPDATA%\OpsKnowledgeSftp\data.db.pre-v3.bak`；从 `v1.1.0`–`v1.3.0`（V1）升级前自动生成并校验 `data.db.pre-v2.bak`。
+  - **如需回滚**：关闭应用后删除同目录 `data.db-wal` / `data.db-shm`（如有），将对应 `data.db.pre-v3.bak`（或 `data.db.pre-v2.bak`）覆盖还原为 `data.db` 即可无损退回旧版本。
+
+---
+
 ## [v1.4.0] - 2026-12-22
 
 > **P2 上传能力增强里程碑**：全面支持安全递归目录上传（预览确认、排除规则、符号链接强跳过、防路径逃逸）、可选三级 SHA-256 完整性校验以及 SQLite V2 上传历史持久化、重启遗留临时文件核查与受控断点续传。
