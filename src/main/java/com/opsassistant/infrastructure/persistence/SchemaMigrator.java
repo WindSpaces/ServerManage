@@ -24,7 +24,8 @@ public class SchemaMigrator {
     private static final List<Migration> MIGRATIONS = List.of(
             new Migration(1, "Initial schema", "/db/migration/V1__init.sql"),
             new Migration(2, "Upload job history and recovery", "/db/migration/V2__upload_history.sql"),
-            new Migration(3, "Recoverable overwrite publish plan", "/db/migration/V3__recoverable_publish_plan.sql")
+            new Migration(3, "Recoverable overwrite publish plan", "/db/migration/V3__recoverable_publish_plan.sql"),
+            new Migration(4, "Upgrade tasks, KB governance and RAG feedback", "/db/migration/V4__upgrade_tasks_and_kb_governance.sql")
     );
 
     private final DatabaseManager dbManager;

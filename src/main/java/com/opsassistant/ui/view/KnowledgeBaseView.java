@@ -1,9 +1,13 @@
 package com.opsassistant.ui.view;
 
 import com.opsassistant.app.AppContext;
+import com.opsassistant.application.KnowledgeBackupService;
 import com.opsassistant.application.KnowledgeService;
 import com.opsassistant.domain.ai.CitationValidationResult;
+import com.opsassistant.domain.knowledge.KnowledgeBackupPreview;
+import com.opsassistant.domain.knowledge.KnowledgeDuplicateMatch;
 import com.opsassistant.domain.knowledge.KnowledgeEntry;
+import com.opsassistant.domain.knowledge.KnowledgeRevision;
 import com.opsassistant.domain.knowledge.KnowledgeSource;
 import com.opsassistant.domain.knowledge.KnowledgeStatus;
 import com.opsassistant.domain.knowledge.UpgradeTemplate;
@@ -11,6 +15,7 @@ import com.opsassistant.infrastructure.document.DocumentParser;
 import com.opsassistant.infrastructure.document.ParsedDocument;
 import com.opsassistant.infrastructure.persistence.AppSettingRepository;
 import com.opsassistant.infrastructure.rag.CitationValidator;
+import com.opsassistant.infrastructure.rag.KnowledgeDiffUtil;
 import com.opsassistant.ui.component.EditorSubPanel;
 import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.MarkdownView;
@@ -24,11 +29,15 @@ import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonBar;
 import javafx.scene.control.ButtonType;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.DatePicker;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
+import javafx.scene.control.MenuButton;
+import javafx.scene.control.MenuItem;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.TextArea;
@@ -41,6 +50,7 @@ import javafx.scene.input.KeyCodeCombination;
 import javafx.scene.input.KeyCombination;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.TransferMode;
+import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -54,13 +64,16 @@ import javafx.util.Duration;
 import java.io.File;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 public class KnowledgeBaseView extends VBox {
     private static final DateTimeFormatter TIME_FMT =
@@ -84,6 +97,9 @@ public class KnowledgeBaseView extends VBox {
     private final TextField appFilterField = new TextField();
     private final TextField serverFilterField = new TextField();
     private final ComboBox<KnowledgeStatus> statusFilterCombo = new ComboBox<>();
+    private final CheckBox dueOnlyCheck = new CheckBox("待复核");
+
+    private Consumer<KnowledgeEntry> onCreateUpgradeTask;
 
     private EditorSubPanel editorSubPanel;
     private KnowledgeEntry editingEntry;
@@ -100,7 +116,13 @@ public class KnowledgeBaseView extends VBox {
     private final TextField versionField = new TextField();
     private final ComboBox<KnowledgeStatus> statusCombo = new ComboBox<>(FXCollections.observableArrayList(KnowledgeStatus.values()));
     private final Label sourceLabel = new Label();
+    private final TextField reviewIntervalField = new TextField();
+    private final DatePicker reviewDuePicker = new DatePicker();
     private final TextField notesField = new TextField();
+    private final TextField changeSummaryField = new TextField();
+    private final Label reviewDueHintLabel = new Label();
+    private final Button historyBtn = new Button("历史版本");
+    private final Button createTaskBtn = new Button("创建升级任务");
     private final TextArea contentArea = new TextArea();
     private final MarkdownView previewView = new MarkdownView();
     private final ScrollPane previewScroll = new ScrollPane(previewView);
@@ -108,6 +130,10 @@ public class KnowledgeBaseView extends VBox {
     private final Label statusLabel = new Label();
 
     private final AtomicLong refreshSeq = new AtomicLong(0);
+
+    public void setOnCreateUpgradeTask(Consumer<KnowledgeEntry> onCreateUpgradeTask) {
+        this.onCreateUpgradeTask = onCreateUpgradeTask;
+    }
 
     public KnowledgeBaseView(AppContext ctx) {
         this.ctx = ctx;
@@ -223,6 +249,8 @@ public class KnowledgeBaseView extends VBox {
         serverTagsField.textProperty().addListener((o, ov, nv) -> mark.run());
         versionField.textProperty().addListener((o, ov, nv) -> mark.run());
         statusCombo.valueProperty().addListener((o, ov, nv) -> mark.run());
+        reviewIntervalField.textProperty().addListener((o, ov, nv) -> mark.run());
+        reviewDuePicker.valueProperty().addListener((o, ov, nv) -> mark.run());
         notesField.textProperty().addListener((o, ov, nv) -> mark.run());
         contentArea.textProperty().addListener((o, ov, nv) -> mark.run());
     }
@@ -260,12 +288,15 @@ public class KnowledgeBaseView extends VBox {
 
         keywordField.setPromptText("关键词（标题/正文）");
         appFilterField.setPromptText("应用名");
+        appFilterField.setPrefWidth(108);
         serverFilterField.setPromptText("服务器标签");
+        serverFilterField.setPrefWidth(108);
         HBox.setHgrow(keywordField, Priority.ALWAYS);
 
         statusFilterCombo.getItems().add(null);
         statusFilterCombo.getItems().addAll(KnowledgeStatus.values());
         statusFilterCombo.setPromptText("全部状态");
+        statusFilterCombo.setPrefWidth(106);
         FrostedComboPopup.install(statusFilterCombo);
         statusFilterCombo.setCellFactory(cb -> new ListCell<>() {
             @Override
@@ -282,19 +313,37 @@ public class KnowledgeBaseView extends VBox {
             }
         });
 
+        dueOnlyCheck.setMinWidth(Region.USE_PREF_SIZE);
+        dueOnlyCheck.setTooltip(new Tooltip("仅显示已到复核日期的升级手册（提醒复核，不会自动改为已过期）"));
+        dueOnlyCheck.selectedProperty().addListener((obs, o, n) -> refreshEntries());
+
         Button searchBtn = new Button("筛选");
         searchBtn.getStyleClass().add("secondary-button");
+        searchBtn.setMinWidth(Region.USE_PREF_SIZE);
         searchBtn.setOnAction(e -> refreshEntries());
 
-        Button importBtn = new Button("上传文件解析导入");
+        Button importBtn = new Button("导入文档");
         importBtn.getStyleClass().add("secondary-button");
+        importBtn.setMinWidth(Region.USE_PREF_SIZE);
+        importBtn.setTooltip(new Tooltip("上传并解析 md / doc / docx / txt / pdf 等文档（自动查重）"));
         importBtn.setOnAction(e -> chooseAndImportFiles());
 
-        Button newBtn = new Button("+ 新建升级手册");
+        MenuItem backupItem = new MenuItem("备份完整知识库 (ZIP，不含凭据)...");
+        backupItem.setOnAction(e -> exportKbZipBackup());
+        MenuItem restoreItem = new MenuItem("从 ZIP 备份验证并恢复...");
+        restoreItem.setOnAction(e -> restoreKbZipBackup());
+        MenuButton backupMenuBtn = new MenuButton("备份/恢复", null, backupItem, restoreItem);
+        backupMenuBtn.getStyleClass().add("secondary-button");
+        backupMenuBtn.setMinWidth(Region.USE_PREF_SIZE);
+
+        Button newBtn = new Button("+ 新建手册");
         newBtn.getStyleClass().add("primary-button");
+        newBtn.setMinWidth(Region.USE_PREF_SIZE);
         newBtn.setOnAction(e -> requestNewBlankEntry());
 
-        bar.getChildren().addAll(keywordField, appFilterField, serverFilterField, statusFilterCombo, searchBtn, importBtn, newBtn);
+        bar.getChildren().addAll(
+                keywordField, appFilterField, serverFilterField, statusFilterCombo,
+                dueOnlyCheck, searchBtn, importBtn, backupMenuBtn, newBtn);
         return bar;
     }
 
@@ -310,6 +359,7 @@ public class KnowledgeBaseView extends VBox {
             private final VBox card = new VBox(5);
             private final HBox row1 = new HBox(8);
             private final Label titleLbl = new Label();
+            private final Label reviewDueBadge = new Label("待复核");
             private final Label statusBadge = new Label();
             private final HBox row2 = new HBox(10);
             private final Label metaLbl = new Label();
@@ -327,9 +377,14 @@ public class KnowledgeBaseView extends VBox {
                 titleLbl.setMaxWidth(Double.MAX_VALUE);
                 HBox.setHgrow(titleLbl, Priority.ALWAYS);
 
+                reviewDueBadge.getStyleClass().addAll("badge", "badge-warning");
+                reviewDueBadge.setMinWidth(Region.USE_PREF_SIZE);
+                reviewDueBadge.setVisible(false);
+                reviewDueBadge.setManaged(false);
+
                 statusBadge.getStyleClass().add("badge");
                 statusBadge.setMinWidth(Region.USE_PREF_SIZE);
-                row1.getChildren().addAll(titleLbl, statusBadge);
+                row1.getChildren().addAll(titleLbl, reviewDueBadge, statusBadge);
 
                 row2.setAlignment(Pos.CENTER_LEFT);
                 metaLbl.getStyleClass().add("kb-card-meta");
@@ -357,12 +412,17 @@ public class KnowledgeBaseView extends VBox {
                 String title = item.getTitle() == null ? "未命名手册" : item.getTitle();
                 String app = (item.getAppName() == null || item.getAppName().isBlank()) ? "未分类" : item.getAppName();
                 String ver = (item.getApplicableVersion() == null || item.getApplicableVersion().isBlank())
-                        ? "" : " · v" + item.getApplicableVersion();
+                        ? "" : " · 适用 " + item.getApplicableVersion();
+                String rev = " · 修订 v" + Math.max(1, item.getCurrentVersion());
                 String tags = (item.getServerTags() == null || item.getServerTags().isEmpty())
                         ? "" : " · 标签: " + String.join(", ", item.getServerTags());
                 String timeText = item.getUpdatedAt() == null ? "-" : TIME_FMT.format(item.getUpdatedAt());
+                boolean reviewDue = item.isReviewDue(Instant.now());
 
                 titleLbl.setText(title);
+                reviewDueBadge.setVisible(reviewDue);
+                reviewDueBadge.setManaged(reviewDue);
+
                 statusBadge.setText(item.getStatus().getDisplayName());
                 statusBadge.getStyleClass().removeAll("badge-connected", "badge-warning", "badge-error", "badge-disconnected");
                 statusBadge.getStyleClass().add(switch (item.getStatus()) {
@@ -371,10 +431,13 @@ public class KnowledgeBaseView extends VBox {
                     case OUTDATED -> "badge-error";
                     case ARCHIVED -> "badge-disconnected";
                 });
-                metaLbl.setText("应用：" + app + ver + tags);
+                metaLbl.setText("应用：" + app + ver + rev + tags);
                 timeLbl.setText("更新：" + timeText);
 
-                fullInfoTip.setText(title + "\n应用：" + app + ver + tags + "\n状态：" + item.getStatus().getDisplayName() + "\n更新：" + timeText);
+                String reviewLine = item.getReviewDueAt() == null ? ""
+                        : "\n复核日期：" + TIME_FMT.format(item.getReviewDueAt()) + (reviewDue ? "（已到期，待复核）" : "");
+                fullInfoTip.setText(title + "\n应用：" + app + ver + rev + tags
+                        + "\n状态：" + item.getStatus().getDisplayName() + reviewLine + "\n更新：" + timeText);
                 setTooltip(fullInfoTip);
                 setGraphic(card);
             }
@@ -470,7 +533,11 @@ public class KnowledgeBaseView extends VBox {
         appNameField.setPromptText("例如：order-service");
         serverTagsField.setPromptText("多个服务器标签用逗号分隔，例如：prod-01, prod-02");
         versionField.setPromptText("例如：2.4.0（可留空）");
+        reviewIntervalField.setPromptText("例如：90（留空不设周期）");
+        reviewDuePicker.setPromptText("可选：下次复核日期");
+        reviewDuePicker.setMaxWidth(Double.MAX_VALUE);
         notesField.setPromptText("可选备注");
+        changeSummaryField.setPromptText("可选：本次修改摘要（记入历史版本）");
 
         statusCombo.setCellFactory(cb -> new ListCell<>() {
             @Override
@@ -500,19 +567,36 @@ public class KnowledgeBaseView extends VBox {
         grid.add(new Label("状态"), 0, 2);
         FrostedComboPopup.install(statusCombo);
         grid.add(statusCombo, 1, 2);
-        grid.add(new Label("来源"), 2, 2);
+        grid.add(new Label("来源 / 版本"), 2, 2);
         grid.add(sourceLabel, 3, 2);
 
-        grid.add(new Label("备注"), 0, 3);
-        grid.add(notesField, 1, 3, 3, 1);
+        grid.add(new Label("复核周期(天)"), 0, 3);
+        grid.add(reviewIntervalField, 1, 3);
+        grid.add(new Label("下次复核日期"), 2, 3);
+        grid.add(reviewDuePicker, 3, 3);
+
+        grid.add(new Label("备注"), 0, 4);
+        grid.add(notesField, 1, 4);
+        grid.add(new Label("修改摘要"), 2, 4);
+        grid.add(changeSummaryField, 3, 4);
 
         GridPane.setHgrow(titleField, Priority.ALWAYS);
         GridPane.setHgrow(appNameField, Priority.ALWAYS);
         GridPane.setHgrow(serverTagsField, Priority.ALWAYS);
         GridPane.setHgrow(versionField, Priority.ALWAYS);
+        GridPane.setHgrow(reviewIntervalField, Priority.ALWAYS);
+        GridPane.setHgrow(reviewDuePicker, Priority.ALWAYS);
+        GridPane.setHgrow(notesField, Priority.ALWAYS);
+        GridPane.setHgrow(changeSummaryField, Priority.ALWAYS);
+
+        reviewDueHintLabel.getStyleClass().add("banner-warning");
+        reviewDueHintLabel.setWrapText(true);
+        reviewDueHintLabel.setVisible(false);
+        reviewDueHintLabel.setManaged(false);
 
         Button templateBtn = new Button("插入标准模板");
         templateBtn.getStyleClass().add("secondary-button");
+        templateBtn.setMinWidth(Region.USE_PREF_SIZE);
         templateBtn.setOnAction(e -> {
             if (contentArea.getText().isBlank() || UiDialogs.showConfirm(getWindow(),
                     "插入模板", "当前正文非空，确定要替换为标准升级手册模板吗？", "")) {
@@ -523,6 +607,7 @@ public class KnowledgeBaseView extends VBox {
         previewScroll.setFitToWidth(true);
         previewScroll.setVisible(false);
         previewToggle.getStyleClass().add("secondary-button");
+        previewToggle.setMinWidth(Region.USE_PREF_SIZE);
         previewToggle.selectedProperty().addListener((obs, o, isPreview) -> {
             if (isPreview) {
                 previewView.setMarkdown(contentArea.getText());
@@ -531,12 +616,34 @@ public class KnowledgeBaseView extends VBox {
             previewScroll.setVisible(isPreview);
         });
 
+        historyBtn.getStyleClass().add("secondary-button");
+        historyBtn.setMinWidth(Region.USE_PREF_SIZE);
+        historyBtn.setDisable(true);
+        historyBtn.setOnAction(e -> {
+            if (editingEntry != null && !isNewDraft) {
+                showRevisionHistoryDialog(editingEntry);
+            }
+        });
+
+        createTaskBtn.getStyleClass().add("secondary-button");
+        createTaskBtn.setMinWidth(Region.USE_PREF_SIZE);
+        createTaskBtn.setDisable(true);
+        createTaskBtn.setTooltip(new Tooltip("基于当前手册锁定只读快照创建一次真实升级任务"));
+        createTaskBtn.setOnAction(e -> {
+            if (editingEntry == null || isNewDraft || onCreateUpgradeTask == null) return;
+            KnowledgeEntry target = editingEntry;
+            guardUnsavedThen(() -> onCreateUpgradeTask.accept(target), null);
+        });
+
         Button saveBtn = new Button("保存并更新索引");
         saveBtn.getStyleClass().add("primary-button");
+        saveBtn.setMinWidth(Region.USE_PREF_SIZE);
         saveBtn.setOnAction(e -> saveCurrentEntry(null));
 
-        HBox editorToolbar = new HBox(8, new Label("正文 Markdown："), templateBtn, previewToggle, saveBtn);
+        FlowPane editorToolbar = new FlowPane(8, 6);
         editorToolbar.setAlignment(Pos.CENTER_LEFT);
+        editorToolbar.getChildren().addAll(
+                new Label("正文 Markdown："), templateBtn, previewToggle, historyBtn, createTaskBtn, saveBtn);
 
         contentArea.setWrapText(true);
         contentArea.setStyle("-fx-font-family: 'Consolas', 'Microsoft YaHei UI', monospace; -fx-font-size: 13px;");
@@ -544,7 +651,7 @@ public class KnowledgeBaseView extends VBox {
         StackPane editorStack = new StackPane(contentArea, previewScroll);
         VBox.setVgrow(editorStack, Priority.ALWAYS);
 
-        box.getChildren().addAll(grid, editorToolbar, editorStack);
+        box.getChildren().addAll(grid, reviewDueHintLabel, editorToolbar, editorStack);
         return box;
     }
 
@@ -632,19 +739,25 @@ public class KnowledgeBaseView extends VBox {
         String app = appFilterField.getText();
         String srv = serverFilterField.getText();
         KnowledgeStatus st = statusFilterCombo.getValue();
+        boolean dueOnly = dueOnlyCheck.isSelected();
         long seq = refreshSeq.incrementAndGet();
 
         ctx.getBackgroundExecutor().submit(() -> {
             List<KnowledgeEntry> found = ctx.getKnowledgeService().search(kw, app, srv, st);
+            if (dueOnly) {
+                Instant now = Instant.now();
+                found = found.stream().filter(e -> e.isReviewDue(now)).toList();
+            }
+            List<KnowledgeEntry> finalFound = found;
             boolean needRebuild = ctx.getKnowledgeService().isIndexRebuildRequired();
             Platform.runLater(() -> {
                 if (refreshSeq.get() != seq) return;
                 suppressListSelection = true;
                 try {
                     String activeId = (!isNewDraft && editingEntry != null) ? editingEntry.getId() : null;
-                    entryItems.setAll(found);
+                    entryItems.setAll(finalFound);
                     if (activeId != null && editorSubPanel.isOpen()) {
-                        for (KnowledgeEntry item : found) {
+                        for (KnowledgeEntry item : finalFound) {
                             if (activeId.equals(item.getId())) {
                                 entryListView.getSelectionModel().select(item);
                                 break;
@@ -791,12 +904,27 @@ public class KnowledgeBaseView extends VBox {
             serverTagsField.setText(String.join(", ", entry.getServerTags()));
             versionField.setText(entry.getApplicableVersion() == null ? "" : entry.getApplicableVersion());
             statusCombo.setValue(entry.getStatus());
-            sourceLabel.setText(entry.getSource().getDisplayName());
+            sourceLabel.setText(entry.getSource().getDisplayName() + " · 修订 v" + Math.max(1, entry.getCurrentVersion()));
+            reviewIntervalField.setText(entry.getReviewIntervalDays() == null ? "" : String.valueOf(entry.getReviewIntervalDays()));
+            reviewDuePicker.setValue(entry.getReviewDueAt() == null
+                    ? null
+                    : entry.getReviewDueAt().atZone(ZoneId.systemDefault()).toLocalDate());
             notesField.setText(entry.getNotes() == null ? "" : entry.getNotes());
+            changeSummaryField.clear();
             contentArea.setText(entry.getContentMarkdown() == null ? "" : entry.getContentMarkdown());
             if (previewToggle.isSelected()) {
                 previewView.setMarkdown(contentArea.getText());
             }
+            boolean reviewDue = entry.isReviewDue(Instant.now());
+            reviewDueHintLabel.setText("提醒：该手册已超过复核日期（"
+                    + (entry.getReviewDueAt() == null ? "-" : TIME_FMT.format(entry.getReviewDueAt()))
+                    + "），请复核步骤准确性并更新“下次复核日期”（系统不会自动将其改为“已过期”）。");
+            reviewDueHintLabel.setVisible(reviewDue);
+            reviewDueHintLabel.setManaged(reviewDue);
+
+            boolean savedEntry = !isNewDraft && entry.getId() != null && !entry.getId().isBlank();
+            historyBtn.setDisable(!savedEntry);
+            createTaskBtn.setDisable(!savedEntry || onCreateUpgradeTask == null);
             clearDirty();
         } finally {
             loadingForm = false;
@@ -813,6 +941,24 @@ public class KnowledgeBaseView extends VBox {
             UiDialogs.showError(getWindow(), "必填项缺失", "保存前必须确认并填写“标题”和“应用名”。", null);
             return false;
         }
+
+        Integer intervalDays = null;
+        String intervalRaw = reviewIntervalField.getText() == null ? "" : reviewIntervalField.getText().trim();
+        if (!intervalRaw.isEmpty()) {
+            try {
+                int parsedDays = Integer.parseInt(intervalRaw);
+                if (parsedDays <= 0 || parsedDays > 3650) {
+                    UiDialogs.showError(getWindow(), "复核周期无效", "复核周期天数必须为 1 到 3650 之间的正整数。", null);
+                    return false;
+                }
+                intervalDays = parsedDays;
+            } catch (NumberFormatException ex) {
+                UiDialogs.showError(getWindow(), "复核周期无效", "复核周期必须填写整数天数（或留空）。", null);
+                return false;
+            }
+        }
+        LocalDate pickedDueDate = reviewDuePicker.getValue();
+        Instant dueAt = pickedDueDate == null ? null : pickedDueDate.atStartOfDay(ZoneId.systemDefault()).toInstant();
 
         KnowledgeStatus chosenStatus = statusCombo.getValue() == null ? KnowledgeStatus.DRAFT : statusCombo.getValue();
         if (chosenStatus == KnowledgeStatus.VERIFIED) {
@@ -846,23 +992,27 @@ public class KnowledgeBaseView extends VBox {
         editingEntry.setServerTags(tags);
         editingEntry.setApplicableVersion(versionField.getText().trim());
         editingEntry.setStatus(chosenStatus);
+        editingEntry.setReviewIntervalDays(intervalDays);
+        editingEntry.setReviewDueAt(dueAt);
         editingEntry.setNotes(notesField.getText().trim());
         editingEntry.setContentMarkdown(contentArea.getText());
 
+        String changeSummary = changeSummaryField.getText() == null ? "" : changeSummaryField.getText().trim();
         KnowledgeEntry toSave = editingEntry;
-        statusLabel.setText("正在保存手册并切分/建立索引...");
+        statusLabel.setText("正在保存手册、记录历史版本并建立索引...");
 
         ctx.getBackgroundExecutor().submit(() -> {
             try {
-                KnowledgeService.SaveResult res = ctx.getKnowledgeService().saveEntry(toSave);
+                KnowledgeService.SaveResult res = ctx.getKnowledgeService().saveEntry(toSave, changeSummary);
                 Platform.runLater(() -> {
                     isNewDraft = false;
                     forceDraftOnlyOnSave = false;
                     pendingAiCitationCount = -1;
-                    clearDirty();
+                    loadIntoEditor(res.entry());
                     editorSubPanel.updateHeader(false, res.entry().getTitle());
                     refreshEntries();
-                    String msg = "已保存手册 [" + res.entry().getTitle() + "]，共生成 " + res.chunkCount() + " 个分块"
+                    String msg = "已保存手册 [" + res.entry().getTitle() + "]（修订 v" + res.entry().getCurrentVersion()
+                            + "），共生成 " + res.chunkCount() + " 个分块"
                             + (res.embedded() ? "（已完成向量化）。" : "。");
                     if (res.embeddingWarning() != null && !res.embeddingWarning().isBlank()) {
                         msg += " " + res.embeddingWarning();
@@ -1083,41 +1233,80 @@ public class KnowledgeBaseView extends VBox {
     }
 
     private void runPreviewParse(Path file, ImportOptions opts) {
-        statusLabel.setText("正在解析文件 " + file.getFileName() + " ...");
+        statusLabel.setText("正在解析文件并查重：" + file.getFileName() + " ...");
         ctx.getBackgroundExecutor().submit(() -> {
             try {
                 ParsedDocument parsed = ctx.getKnowledgeService().parseDocument(file);
-                Platform.runLater(() -> guardUnsavedThen(() -> {
-                    suppressListSelection = true;
-                    try {
-                        entryListView.getSelectionModel().clearSelection();
-                    } finally {
-                        suppressListSelection = false;
-                    }
-                    isNewDraft = true;
-                    forceDraftOnlyOnSave = false;
-                    KnowledgeEntry draft = new KnowledgeEntry();
-                    draft.setTitle(parsed.suggestedTitle().isBlank() ? file.getFileName().toString() : parsed.suggestedTitle());
-                    draft.setAppName(!parsed.suggestedAppName().isBlank() ? parsed.suggestedAppName() : opts.defaultAppName());
-                    draft.setApplicableVersion(parsed.suggestedVersion());
-                    List<String> tags = new ArrayList<>(opts.serverTags());
-                    for (String t : parsed.suggestedServerTags()) {
-                        if (!tags.contains(t)) tags.add(t);
-                    }
-                    draft.setServerTags(tags);
-                    draft.setStatus(KnowledgeStatus.DRAFT);
-                    draft.setSource(KnowledgeSource.IMPORTED);
-                    draft.setNotes("由本地文件解析导入：" + parsed.originalFileName() + "（" + parsed.detectedFormat() + "）");
-                    draft.setContentMarkdown(parsed.contentMarkdown());
+                String candidateTitle = parsed.suggestedTitle().isBlank() ? file.getFileName().toString() : parsed.suggestedTitle();
+                String candidateApp = !parsed.suggestedAppName().isBlank() ? parsed.suggestedAppName() : opts.defaultAppName();
+                List<KnowledgeDuplicateMatch> duplicates = ctx.getKnowledgeService().detectDuplicates(
+                        candidateTitle, candidateApp, parsed.suggestedVersion(), parsed.contentMarkdown());
 
-                    showEditorPane();
-                    editorSubPanel.openWithTransition(true, "新建升级手册（导入预览）", () -> {
-                        loadIntoEditor(draft);
-                        markDirty();
-                        String warnText = parsed.warnings().isEmpty() ? "" : " 注意：" + String.join("；", parsed.warnings());
-                        statusLabel.setText("文件已解析到编辑器（格式：" + parsed.detectedFormat() + "），核对后请点击“保存并更新索引”。" + warnText);
-                    });
-                }, null));
+                Platform.runLater(() -> {
+                    KnowledgeDuplicateMatch selectedDup = duplicates.isEmpty() ? null : duplicates.get(0);
+                    KnowledgeDuplicateMatch.DuplicateImportAction action = KnowledgeDuplicateMatch.DuplicateImportAction.CREATE_NEW_VERSION;
+                    if (!duplicates.isEmpty()) {
+                        DuplicateDecision dec = askDuplicateDecisionDialog(parsed, duplicates);
+                        action = dec.action();
+                        selectedDup = dec.target();
+                        if (action == KnowledgeDuplicateMatch.DuplicateImportAction.SKIP_CANCEL) {
+                            statusLabel.setText("已取消导入重复文档：" + file.getFileName());
+                            return;
+                        }
+                    }
+
+                    final KnowledgeDuplicateMatch finalDup = selectedDup;
+                    final KnowledgeDuplicateMatch.DuplicateImportAction finalAction = action;
+                    guardUnsavedThen(() -> {
+                        suppressListSelection = true;
+                        try {
+                            entryListView.getSelectionModel().clearSelection();
+                        } finally {
+                            suppressListSelection = false;
+                        }
+                        KnowledgeEntry targetEntry;
+                        boolean openAsNew;
+                        if (finalDup != null && finalAction == KnowledgeDuplicateMatch.DuplicateImportAction.REPLACE_EXISTING_AS_DRAFT) {
+                            targetEntry = ctx.getKnowledgeService().findById(finalDup.existingEntry().getId())
+                                    .orElse(finalDup.existingEntry());
+                            targetEntry.setStatus(KnowledgeStatus.DRAFT);
+                            targetEntry.setSource(KnowledgeSource.IMPORTED);
+                            targetEntry.setContentMarkdown(parsed.contentMarkdown());
+                            targetEntry.setNotes("由导入替换草稿：" + parsed.originalFileName() + "（" + parsed.detectedFormat() + "）");
+                            openAsNew = false;
+                        } else {
+                            targetEntry = new KnowledgeEntry();
+                            String finalTitle = (finalDup != null && finalAction == KnowledgeDuplicateMatch.DuplicateImportAction.CREATE_NEW_VERSION)
+                                    ? candidateTitle + " (导入新版)"
+                                    : candidateTitle;
+                            targetEntry.setTitle(finalTitle);
+                            targetEntry.setAppName(candidateApp);
+                            targetEntry.setApplicableVersion(parsed.suggestedVersion());
+                            List<String> tags = new ArrayList<>(opts.serverTags());
+                            for (String t : parsed.suggestedServerTags()) {
+                                if (!tags.contains(t)) tags.add(t);
+                            }
+                            targetEntry.setServerTags(tags);
+                            targetEntry.setStatus(KnowledgeStatus.DRAFT);
+                            targetEntry.setSource(KnowledgeSource.IMPORTED);
+                            targetEntry.setNotes("由本地文件解析导入：" + parsed.originalFileName() + "（" + parsed.detectedFormat() + "）");
+                            targetEntry.setContentMarkdown(parsed.contentMarkdown());
+                            openAsNew = true;
+                        }
+                        isNewDraft = openAsNew;
+                        forceDraftOnlyOnSave = false;
+                        pendingAiCitationCount = -1;
+
+                        showEditorPane();
+                        String panelTitle = openAsNew ? "新建升级手册（导入预览）" : "替换现有手册为草稿（" + targetEntry.getTitle() + "）";
+                        editorSubPanel.openWithTransition(openAsNew, panelTitle, () -> {
+                            loadIntoEditor(targetEntry);
+                            markDirty();
+                            String warnText = parsed.warnings().isEmpty() ? "" : " 注意：" + String.join("；", parsed.warnings());
+                            statusLabel.setText("文件已解析到编辑器（格式：" + parsed.detectedFormat() + "），核对后请点击“保存并更新索引”。" + warnText);
+                        });
+                    }, null);
+                });
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     statusLabel.setText("解析失败：" + e.getMessage());
@@ -1128,40 +1317,339 @@ public class KnowledgeBaseView extends VBox {
     }
 
     private void runBatchImport(List<Path> files, ImportOptions opts) {
-        statusLabel.setText("正在解析并导入 " + files.size() + " 个文件，请稍候...");
+        statusLabel.setText("正在解析、查重并导入 " + files.size() + " 个文件，请稍候...");
         ctx.getBackgroundExecutor().submit(() -> {
-            KnowledgeService.BatchImportResult res = ctx.getKnowledgeService().importDocuments(
-                    files, opts.defaultAppName(), opts.serverTags(), opts.status());
+            int succeeded = 0;
+            int skipped = 0;
+            int failed = 0;
+            StringBuilder summary = new StringBuilder();
+            KnowledgeEntry firstImported = null;
+
+            for (Path file : files) {
+                String fileName = file == null ? "(unknown)" : file.getFileName().toString();
+                try {
+                    ParsedDocument parsed = ctx.getKnowledgeService().parseDocument(file);
+                    if (parsed.contentMarkdown() == null || parsed.contentMarkdown().isBlank()) {
+                        failed++;
+                        summary.append("✗ ").append(fileName).append(" → 未能提取有效文本\n");
+                        continue;
+                    }
+                    String candTitle = parsed.suggestedTitle().isBlank() ? fileName : parsed.suggestedTitle();
+                    String candApp = !parsed.suggestedAppName().isBlank() ? parsed.suggestedAppName() : opts.defaultAppName();
+                    List<KnowledgeDuplicateMatch> duplicates = ctx.getKnowledgeService().detectDuplicates(
+                            candTitle, candApp, parsed.suggestedVersion(), parsed.contentMarkdown());
+
+                    KnowledgeDuplicateMatch chosenDup = null;
+                    KnowledgeDuplicateMatch.DuplicateImportAction chosenAction = KnowledgeDuplicateMatch.DuplicateImportAction.CREATE_NEW_VERSION;
+                    if (!duplicates.isEmpty()) {
+                        CompletableFuture<DuplicateDecision> future = new CompletableFuture<>();
+                        Platform.runLater(() -> {
+                            try {
+                                future.complete(askDuplicateDecisionDialog(parsed, duplicates));
+                            } catch (Exception ex) {
+                                future.complete(new DuplicateDecision(null, KnowledgeDuplicateMatch.DuplicateImportAction.SKIP_CANCEL));
+                            }
+                        });
+                        DuplicateDecision dec = future.get();
+                        chosenDup = dec.target();
+                        chosenAction = dec.action();
+                    }
+
+                    if (chosenAction == KnowledgeDuplicateMatch.DuplicateImportAction.SKIP_CANCEL) {
+                        skipped++;
+                        summary.append("↷ ").append(fileName).append(" → 发现重复，已跳过\n");
+                        continue;
+                    }
+
+                    KnowledgeService.SaveResult saved = ctx.getKnowledgeService().importParsedDocumentWithDecision(
+                            parsed, opts.defaultAppName(), opts.serverTags(), opts.status(), chosenDup, chosenAction);
+                    if (saved != null) {
+                        if (firstImported == null) firstImported = saved.entry();
+                        succeeded++;
+                        summary.append("✓ ").append(fileName)
+                                .append(" → 标题：").append(saved.entry().getTitle())
+                                .append("（修订 v").append(saved.entry().getCurrentVersion())
+                                .append("，").append(saved.chunkCount()).append(" 个分块")
+                                .append(saved.embedded() ? "，已向量化" : "").append("）\n");
+                    }
+                } catch (Exception e) {
+                    failed++;
+                    summary.append("✗ ").append(fileName).append(" → 失败：").append(e.getMessage()).append('\n');
+                }
+            }
+
+            final int finalSucceeded = succeeded;
+            final int finalSkipped = skipped;
+            final int finalFailed = failed;
+            final KnowledgeEntry finalFirst = firstImported;
+            final String finalReport = "共选择 " + files.size() + " 个文件，成功导入 " + finalSucceeded
+                    + " 个，跳过 " + finalSkipped + " 个，失败 " + finalFailed + " 个。\n\n" + summary;
+
             Platform.runLater(() -> {
                 refreshEntries();
-                StringBuilder summary = new StringBuilder();
-                summary.append("共选择 ").append(res.totalFiles()).append(" 个文件，成功导入 ")
-                        .append(res.succeeded()).append(" 个，失败 ").append(res.failed()).append(" 个。\n\n");
-                KnowledgeEntry firstImported = null;
-                for (KnowledgeService.ImportItemResult item : res.items()) {
-                    if (item.success()) {
-                        if (firstImported == null) firstImported = item.entry();
-                        summary.append("✓ ").append(item.fileName())
-                                .append(" → 标题：").append(item.entry().getTitle())
-                                .append("（").append(item.chunkCount()).append(" 个分块")
-                                .append(item.embedded() ? "，已向量化" : "").append("）");
-                        if (!item.warnings().isEmpty()) {
-                            summary.append(" [提示：").append(String.join("；", item.warnings())).append("]");
-                        }
-                        summary.append('\n');
-                    } else {
-                        summary.append("✗ ").append(item.fileName())
-                                .append(" → 失败：").append(item.errorMessage()).append('\n');
-                    }
+                if (finalFirst != null) {
+                    openEntryById(finalFirst.getId());
                 }
-                if (firstImported != null) {
-                    openEntryById(firstImported.getId());
-                }
-                statusLabel.setText("导入完成：成功 " + res.succeeded() + " / " + res.totalFiles() + " 个文件。");
+                statusLabel.setText("导入完成：成功 " + finalSucceeded + "，跳过 " + finalSkipped + "，失败 " + finalFailed);
                 UiDialogs.showInfo(getWindow(), "文档导入完成",
-                        "成功导入 " + res.succeeded() + " 个，失败 " + res.failed() + " 个",
-                        summary.toString().trim());
+                        "成功 " + finalSucceeded + " 个，跳过 " + finalSkipped + " 个，失败 " + finalFailed + " 个",
+                        finalReport.trim());
             });
+        });
+    }
+
+    private record DuplicateDecision(
+            KnowledgeDuplicateMatch target,
+            KnowledgeDuplicateMatch.DuplicateImportAction action) {}
+
+    private DuplicateDecision askDuplicateDecisionDialog(ParsedDocument parsed, List<KnowledgeDuplicateMatch> matches) {
+        Dialog<DuplicateDecision> dialog = new Dialog<>();
+        dialog.initOwner(getWindow());
+        UiDialogs.applyTheme(dialog.getDialogPane());
+        dialog.setTitle("检测到重复或高度相似的手册");
+        dialog.setHeaderText("待导入文档 [" + parsed.originalFileName() + "] 与本地已有手册疑似重复");
+
+        ButtonType replaceBtn = new ButtonType("替换现有草稿", ButtonBar.ButtonData.OTHER);
+        ButtonType newVerBtn = new ButtonType("创建为新版本", ButtonBar.ButtonData.OK_DONE);
+        ButtonType skipBtn = new ButtonType("跳过 / 取消", ButtonBar.ButtonData.CANCEL_CLOSE);
+        dialog.getDialogPane().getButtonTypes().setAll(replaceBtn, newVerBtn, skipBtn);
+
+        VBox content = new VBox(10);
+        content.setPadding(new Insets(10));
+        content.setPrefWidth(680);
+
+        ComboBox<KnowledgeDuplicateMatch> matchCombo = new ComboBox<>(FXCollections.observableArrayList(matches));
+        matchCombo.setMaxWidth(Double.MAX_VALUE);
+        matchCombo.getSelectionModel().selectFirst();
+        FrostedComboPopup.install(matchCombo);
+        matchCombo.setCellFactory(lv -> new ListCell<>() {
+            @Override
+            protected void updateItem(KnowledgeDuplicateMatch item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                } else {
+                    setText("[" + item.matchType().getDisplayName() + "] " + item.existingEntry().getTitle()
+                            + " (" + item.existingEntry().getAppName() + " · " + item.existingEntry().getStatus().getDisplayName()
+                            + " · 相似度 " + Math.round(item.similarityScore() * 100) + "%)");
+                }
+            }
+        });
+        matchCombo.setButtonCell(matchCombo.getCellFactory().call(null));
+
+        Label reasonLabel = new Label();
+        reasonLabel.getStyleClass().add("muted-text");
+        reasonLabel.setWrapText(true);
+
+        TextArea diffArea = new TextArea();
+        diffArea.setEditable(false);
+        diffArea.setWrapText(false);
+        diffArea.setPrefRowCount(14);
+        diffArea.setStyle("-fx-font-family: 'Consolas', 'Microsoft YaHei UI', monospace; -fx-font-size: 12px;");
+
+        Runnable updateDiff = () -> {
+            KnowledgeDuplicateMatch sel = matchCombo.getValue();
+            if (sel == null) return;
+            reasonLabel.setText("命中原因：" + sel.reason()
+                    + "\n说明：“替换现有草稿”会保留现有手册历史版本并将新内容存为草稿；“创建为新版本”将独立新建一篇手册。");
+            diffArea.setText(KnowledgeDiffUtil.formatUnifiedText(
+                    "已有手册：" + sel.existingEntry().getTitle() + " (v" + sel.existingEntry().getCurrentVersion() + ")",
+                    sel.existingEntry().getContentMarkdown(),
+                    "待导入文档：" + parsed.originalFileName(),
+                    parsed.contentMarkdown()));
+        };
+        matchCombo.valueProperty().addListener((obs, o, n) -> updateDiff.run());
+        updateDiff.run();
+
+        content.getChildren().addAll(new Label("疑似重复的已有手册："), matchCombo, reasonLabel, new Label("内容差异对比："), diffArea);
+        dialog.getDialogPane().setContent(content);
+
+        dialog.setResultConverter(btn -> {
+            KnowledgeDuplicateMatch target = matchCombo.getValue();
+            if (btn == replaceBtn) {
+                return new DuplicateDecision(target, KnowledgeDuplicateMatch.DuplicateImportAction.REPLACE_EXISTING_AS_DRAFT);
+            }
+            if (btn == newVerBtn) {
+                return new DuplicateDecision(target, KnowledgeDuplicateMatch.DuplicateImportAction.CREATE_NEW_VERSION);
+            }
+            return new DuplicateDecision(target, KnowledgeDuplicateMatch.DuplicateImportAction.SKIP_CANCEL);
+        });
+
+        return dialog.showAndWait()
+                .orElse(new DuplicateDecision(null, KnowledgeDuplicateMatch.DuplicateImportAction.SKIP_CANCEL));
+    }
+
+    private void showRevisionHistoryDialog(KnowledgeEntry entry) {
+        List<KnowledgeRevision> revisions = ctx.getKnowledgeService().listRevisions(entry.getId());
+        if (revisions.isEmpty()) {
+            UiDialogs.showInfo(getWindow(), "历史版本", "当前手册尚无历史修订记录", "再次保存修改后将自动记录历史版本并支持行级对比。");
+            return;
+        }
+
+        Dialog<Void> dialog = new Dialog<>();
+        dialog.initOwner(getWindow());
+        UiDialogs.applyTheme(dialog.getDialogPane());
+        dialog.setTitle("历史版本与行级对比 · " + entry.getTitle());
+        dialog.setHeaderText("共记录 " + revisions.size() + " 个不可变历史版本（每次保存自动归档）");
+        dialog.getDialogPane().getButtonTypes().setAll(ButtonType.CLOSE);
+
+        VBox content = new VBox(10);
+        content.setPadding(new Insets(10));
+        content.setPrefWidth(760);
+        content.setPrefHeight(540);
+
+        ComboBox<KnowledgeRevision> leftCombo = new ComboBox<>(FXCollections.observableArrayList(revisions));
+        ComboBox<KnowledgeRevision> rightCombo = new ComboBox<>(FXCollections.observableArrayList(revisions));
+        FrostedComboPopup.install(leftCombo);
+        FrostedComboPopup.install(rightCombo);
+
+        javafx.util.Callback<ListView<KnowledgeRevision>, ListCell<KnowledgeRevision>> cellFactory = lv -> new ListCell<>() {
+            @Override
+            protected void updateItem(KnowledgeRevision item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                } else {
+                    String t = item.createdAt() == null ? "-" : TIME_FMT.format(item.createdAt());
+                    setText("v" + item.versionNumber() + " · " + t + " · " + item.status().getDisplayName()
+                            + (item.changeSummary().isBlank() ? "" : " — " + item.changeSummary()));
+                }
+            }
+        };
+        leftCombo.setCellFactory(cellFactory);
+        leftCombo.setButtonCell(cellFactory.call(null));
+        rightCombo.setCellFactory(cellFactory);
+        rightCombo.setButtonCell(cellFactory.call(null));
+
+        // revisions are sorted DESC by versionNumber: index 0 is latest, index 1 is previous
+        rightCombo.getSelectionModel().select(0);
+        leftCombo.getSelectionModel().select(revisions.size() > 1 ? 1 : 0);
+
+        HBox selectors = new HBox(8,
+                new Label("对比基准："), leftCombo,
+                new Label("对比目标："), rightCombo);
+        selectors.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(leftCombo, Priority.ALWAYS);
+        HBox.setHgrow(rightCombo, Priority.ALWAYS);
+        leftCombo.setMaxWidth(Double.MAX_VALUE);
+        rightCombo.setMaxWidth(Double.MAX_VALUE);
+
+        Label revMetaLabel = new Label();
+        revMetaLabel.getStyleClass().add("muted-text");
+        revMetaLabel.setWrapText(true);
+
+        TextArea diffArea = new TextArea();
+        diffArea.setEditable(false);
+        diffArea.setWrapText(false);
+        diffArea.setStyle("-fx-font-family: 'Consolas', 'Microsoft YaHei UI', monospace; -fx-font-size: 12px;");
+        VBox.setVgrow(diffArea, Priority.ALWAYS);
+
+        Runnable renderDiff = () -> {
+            KnowledgeRevision l = leftCombo.getValue();
+            KnowledgeRevision r = rightCombo.getValue();
+            if (l == null || r == null) return;
+            revMetaLabel.setText("目标版本 v" + r.versionNumber() + " 摘要："
+                    + (r.changeSummary().isBlank() ? "（无）" : r.changeSummary())
+                    + " · 状态：" + r.status().getDisplayName()
+                    + " · 标签：" + (r.serverTags().isEmpty() ? "无" : String.join(", ", r.serverTags())));
+            diffArea.setText(ctx.getKnowledgeService().diffRevisions(entry.getId(), l.versionNumber(), r.versionNumber()));
+        };
+        leftCombo.valueProperty().addListener((o, ov, nv) -> renderDiff.run());
+        rightCombo.valueProperty().addListener((o, ov, nv) -> renderDiff.run());
+        renderDiff.run();
+
+        content.getChildren().addAll(selectors, revMetaLabel, diffArea);
+        dialog.getDialogPane().setContent(content);
+        dialog.setResizable(true);
+        dialog.showAndWait();
+    }
+
+    private void exportKbZipBackup() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("保存完整知识库备份 (ZIP)");
+        chooser.setInitialFileName("servermanage-kb-backup-"
+                + DateTimeFormatter.ofPattern("yyyyMMdd-HHmm").withZone(ZoneId.systemDefault()).format(Instant.now()) + ".zip");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("知识库备份压缩包 (*.zip)", "*.zip"));
+        File file = chooser.showSaveDialog(getWindow());
+        if (file == null) return;
+
+        statusLabel.setText("正在打包知识库备份...");
+        ctx.getBackgroundExecutor().submit(() -> {
+            try {
+                KnowledgeBackupService.BackupManifest m = ctx.getKnowledgeBackupService().exportBackup(file.toPath());
+                Platform.runLater(() -> {
+                    statusLabel.setText("知识库备份成功：" + file.getName());
+                    UiDialogs.showInfo(getWindow(), "知识库备份完成",
+                            "已生成校验保护的知识库 ZIP 备份",
+                            "文件：" + file.getAbsolutePath()
+                                    + "\n手册数：" + m.entryCount()
+                                    + " · 历史版本数：" + m.revisionCount()
+                                    + " · 非敏感配置项：" + m.settingCount()
+                                    + "\n安全声明：本备份不包含任何服务器密码、私钥口令、API Key 或密钥库文件。");
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    statusLabel.setText("备份失败：" + ex.getMessage());
+                    UiDialogs.showError(getWindow(), "知识库备份失败", ex.getMessage(), ex.toString());
+                });
+            }
+        });
+    }
+
+    private void restoreKbZipBackup() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("选择要恢复的知识库备份 (ZIP)");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("知识库备份压缩包 (*.zip)", "*.zip"));
+        File file = chooser.showOpenDialog(getWindow());
+        if (file == null) return;
+
+        statusLabel.setText("正在校验备份文件完整性...");
+        ctx.getBackgroundExecutor().submit(() -> {
+            try {
+                KnowledgeBackupPreview preview = ctx.getKnowledgeBackupService().inspectBackup(file.toPath());
+                Platform.runLater(() -> {
+                    String overlap = preview.overlappingEntryTitles().isEmpty()
+                            ? "无"
+                            : String.join("、", preview.overlappingEntryTitles().subList(0, Math.min(8, preview.overlappingEntryTitles().size())))
+                              + (preview.overlappingEntryTitles().size() > 8 ? " 等共 " + preview.overlappingEntryTitles().size() + " 篇" : "");
+                    boolean confirmed = UiDialogs.showConfirm(getWindow(),
+                            "确认恢复知识库备份",
+                            "校验通过（格式 v" + preview.formatVersion() + "，SHA-256 完整）。确认覆盖当前本地知识库？",
+                            "备份时间：" + (preview.createdAt() == null ? "-" : TIME_FMT.format(preview.createdAt()))
+                                    + "\n将恢复：" + preview.backupEntryCount() + " 篇手册、" + preview.backupRevisionCount()
+                                    + " 条历史版本、" + preview.backupSettingCount() + " 项非敏感配置"
+                                    + "\n将替换当前本机：" + preview.currentLocalEntryCount() + " 篇手册、" + preview.currentLocalRevisionCount() + " 条历史版本"
+                                    + "\n同 ID 重叠手册：" + overlap
+                                    + "\n\n注意：服务器列表、凭据、AI 服务商配置与上传记录完全不受影响。");
+                    if (!confirmed) {
+                        statusLabel.setText("已取消恢复备份。");
+                        return;
+                    }
+                    ctx.getBackgroundExecutor().submit(() -> {
+                        try {
+                            KnowledgeBackupService.RestoreResult res = ctx.getKnowledgeBackupService().restoreBackup(file.toPath());
+                            Platform.runLater(() -> {
+                                editingEntry = null;
+                                isNewDraft = false;
+                                clearDirty();
+                                editorSubPanel.closeWithTransition(this::hideEditorPane);
+                                refreshEntries();
+                                statusLabel.setText("已恢复知识库：" + res.restoredEntries() + " 篇手册，" + res.restoredRevisions() + " 条历史版本。");
+                                UiDialogs.showInfo(getWindow(), "知识库恢复完成",
+                                        "成功恢复 " + res.restoredEntries() + " 篇手册与 " + res.restoredRevisions() + " 条历史版本",
+                                        "关键词检索已立即生效；如已配置向量服务，请按提示重建向量索引。");
+                            });
+                        } catch (Exception ex) {
+                            Platform.runLater(() -> UiDialogs.showError(getWindow(), "恢复失败", ex.getMessage(), ex.toString()));
+                        }
+                    });
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    statusLabel.setText("备份校验失败：" + ex.getMessage());
+                    UiDialogs.showError(getWindow(), "备份校验失败", ex.getMessage(), ex.toString());
+                });
+            }
         });
     }
 

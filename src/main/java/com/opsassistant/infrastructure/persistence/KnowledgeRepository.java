@@ -76,8 +76,9 @@ public class KnowledgeRepository {
         String upsertEntrySql = """
                 INSERT INTO knowledge_entry (
                     id, title, app_name, server_tags, applicable_version, status,
-                    content_markdown, source, notes, created_at, updated_at, last_verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    content_markdown, source, notes, created_at, updated_at, last_verified_at,
+                    review_due_at, review_interval_days, content_sha256, current_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     app_name = excluded.app_name,
@@ -88,7 +89,11 @@ public class KnowledgeRepository {
                     source = excluded.source,
                     notes = excluded.notes,
                     updated_at = excluded.updated_at,
-                    last_verified_at = excluded.last_verified_at
+                    last_verified_at = excluded.last_verified_at,
+                    review_due_at = excluded.review_due_at,
+                    review_interval_days = excluded.review_interval_days,
+                    content_sha256 = excluded.content_sha256,
+                    current_version = excluded.current_version
                 """;
         String deleteChunksSql = "DELETE FROM knowledge_chunk WHERE entry_id = ?";
         String insertChunkSql = """
@@ -118,6 +123,18 @@ public class KnowledgeRepository {
                     } else {
                         ps.setNull(12, Types.VARCHAR);
                     }
+                    if (entry.getReviewDueAt() != null) {
+                        ps.setString(13, entry.getReviewDueAt().toString());
+                    } else {
+                        ps.setNull(13, Types.VARCHAR);
+                    }
+                    if (entry.getReviewIntervalDays() != null) {
+                        ps.setInt(14, entry.getReviewIntervalDays());
+                    } else {
+                        ps.setNull(14, Types.INTEGER);
+                    }
+                    ps.setString(15, entry.getContentSha256());
+                    ps.setInt(16, Math.max(1, entry.getCurrentVersion()));
                     ps.executeUpdate();
                 }
 
@@ -191,6 +208,82 @@ public class KnowledgeRepository {
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("删除知识条目失败: " + e.getMessage(), e);
+        }
+    }
+
+    public void replaceAllEntriesAndChunksInTransaction(Connection conn,
+                                                        List<KnowledgeEntry> entries,
+                                                        java.util.Map<String, List<KnowledgeChunk>> chunksByEntry) throws SQLException {
+        Instant now = Instant.now();
+        try (PreparedStatement delChunks = conn.prepareStatement("DELETE FROM knowledge_chunk");
+             PreparedStatement delEntries = conn.prepareStatement("DELETE FROM knowledge_entry")) {
+            delChunks.executeUpdate();
+            delEntries.executeUpdate();
+        }
+        String insertEntrySql = """
+                INSERT INTO knowledge_entry (
+                    id, title, app_name, server_tags, applicable_version, status,
+                    content_markdown, source, notes, created_at, updated_at, last_verified_at,
+                    review_due_at, review_interval_days, content_sha256, current_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """;
+        String insertChunkSql = """
+                INSERT INTO knowledge_chunk (
+                    id, entry_id, chunk_index, section_title, content, char_offset,
+                    embedding_blob, embedding_provider_id, embedding_model, embedding_dim, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """;
+        if (entries != null && !entries.isEmpty()) {
+            try (PreparedStatement ps = conn.prepareStatement(insertEntrySql);
+                 PreparedStatement chunkPs = conn.prepareStatement(insertChunkSql)) {
+                for (KnowledgeEntry entry : entries) {
+                    String tagsJson;
+                    try {
+                        tagsJson = objectMapper.writeValueAsString(entry.getServerTags());
+                    } catch (Exception e) {
+                        tagsJson = "[]";
+                    }
+                    ps.setString(1, entry.getId());
+                    ps.setString(2, entry.getTitle());
+                    ps.setString(3, entry.getAppName());
+                    ps.setString(4, tagsJson);
+                    ps.setString(5, entry.getApplicableVersion() == null ? "" : entry.getApplicableVersion());
+                    ps.setString(6, entry.getStatus().name());
+                    ps.setString(7, entry.getContentMarkdown() == null ? "" : entry.getContentMarkdown());
+                    ps.setString(8, entry.getSource().name());
+                    ps.setString(9, entry.getNotes() == null ? "" : entry.getNotes());
+                    ps.setString(10, (entry.getCreatedAt() == null ? now : entry.getCreatedAt()).toString());
+                    ps.setString(11, (entry.getUpdatedAt() == null ? now : entry.getUpdatedAt()).toString());
+                    if (entry.getLastVerifiedAt() != null) {
+                        ps.setString(12, entry.getLastVerifiedAt().toString());
+                    } else {
+                        ps.setNull(12, Types.VARCHAR);
+                    }
+                    if (entry.getReviewDueAt() != null) {
+                        ps.setString(13, entry.getReviewDueAt().toString());
+                    } else {
+                        ps.setNull(13, Types.VARCHAR);
+                    }
+                    if (entry.getReviewIntervalDays() != null) {
+                        ps.setInt(14, entry.getReviewIntervalDays());
+                    } else {
+                        ps.setNull(14, Types.INTEGER);
+                    }
+                    ps.setString(15, entry.getContentSha256());
+                    ps.setInt(16, Math.max(1, entry.getCurrentVersion()));
+                    ps.addBatch();
+
+                    List<KnowledgeChunk> entryChunks = chunksByEntry == null ? null : chunksByEntry.get(entry.getId());
+                    if (entryChunks != null) {
+                        for (KnowledgeChunk chunk : entryChunks) {
+                            bindChunk(chunkPs, entry.getId(), chunk, now);
+                            chunkPs.addBatch();
+                        }
+                    }
+                }
+                ps.executeBatch();
+                chunkPs.executeBatch();
+            }
         }
     }
 
@@ -325,6 +418,16 @@ public class KnowledgeRepository {
         if (verified != null && !verified.isBlank()) {
             e.setLastVerifiedAt(Instant.parse(verified));
         }
+        String reviewDue = rs.getString("review_due_at");
+        if (reviewDue != null && !reviewDue.isBlank()) {
+            e.setReviewDueAt(Instant.parse(reviewDue));
+        }
+        int intervalDays = rs.getInt("review_interval_days");
+        e.setReviewIntervalDays(rs.wasNull() ? null : intervalDays);
+        String sha = rs.getString("content_sha256");
+        e.setContentSha256(sha == null ? "" : sha);
+        int ver = rs.getInt("current_version");
+        e.setCurrentVersion(rs.wasNull() || ver < 1 ? 1 : ver);
         return e;
     }
 

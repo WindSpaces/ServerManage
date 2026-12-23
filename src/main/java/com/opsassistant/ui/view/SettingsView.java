@@ -2,10 +2,12 @@ package com.opsassistant.ui.view;
 
 import com.opsassistant.app.AppContext;
 import com.opsassistant.application.AiProviderService;
+import com.opsassistant.application.KnowledgeBackupService;
 import com.opsassistant.application.KnowledgeService;
 import com.opsassistant.domain.ai.AiProviderProfile;
 import com.opsassistant.domain.ai.AiProviderType;
 import com.opsassistant.domain.ai.AiTestResult;
+import com.opsassistant.domain.knowledge.KnowledgeBackupPreview;
 import com.opsassistant.domain.server.ConnectionState;
 import com.opsassistant.ui.component.EditorSubPanel;
 import com.opsassistant.ui.component.FrostedComboPopup;
@@ -37,9 +39,13 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.DirectoryChooser;
+import javafx.stage.FileChooser;
 import javafx.stage.Window;
 
 import java.io.File;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -434,7 +440,19 @@ public class SettingsView extends VBox {
         pathLbl.setTooltip(new Tooltip(ctx.getDataDir().toAbsolutePath().toString()));
         HBox.setHgrow(pathLbl, Priority.ALWAYS);
 
-        Button exportBtn = new Button("导出全部知识库为 Markdown");
+        Button backupZipBtn = new Button("备份知识库 (ZIP)");
+        backupZipBtn.getStyleClass().add("secondary-button");
+        backupZipBtn.setMinWidth(Region.USE_PREF_SIZE);
+        backupZipBtn.setTooltip(new Tooltip("打包知识手册、全部历史版本与非敏感设置（绝不包含任何密码/私钥口令/API Key）"));
+        backupZipBtn.setOnAction(e -> exportKbZipBackup());
+
+        Button restoreZipBtn = new Button("从备份恢复...");
+        restoreZipBtn.getStyleClass().add("secondary-button");
+        restoreZipBtn.setMinWidth(Region.USE_PREF_SIZE);
+        restoreZipBtn.setTooltip(new Tooltip("先校验 ZIP 格式与 SHA-256 并预览影响范围，再确认恢复知识库"));
+        restoreZipBtn.setOnAction(e -> restoreKbZipBackup());
+
+        Button exportBtn = new Button("导出全部 Markdown");
         exportBtn.getStyleClass().add("secondary-button");
         exportBtn.setMinWidth(Region.USE_PREF_SIZE);
         exportBtn.setOnAction(e -> exportMarkdown());
@@ -444,7 +462,7 @@ public class SettingsView extends VBox {
         wipeBtn.setMinWidth(Region.USE_PREF_SIZE);
         wipeBtn.setOnAction(e -> wipeAllData());
 
-        HBox row = new HBox(10, pathLbl, exportBtn, wipeBtn);
+        HBox row = new HBox(8, pathLbl, backupZipBtn, restoreZipBtn, exportBtn, wipeBtn);
         row.setAlignment(Pos.CENTER_LEFT);
 
         // Remote overwrite backup retention policy (1-30 days, default 7)
@@ -1000,6 +1018,77 @@ public class SettingsView extends VBox {
                     UiDialogs.showError(getWindow(), "索引重建失败", res.message(), null);
                 }
             });
+        });
+    }
+
+    private void exportKbZipBackup() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("保存完整知识库备份 (ZIP)");
+        chooser.setInitialFileName("servermanage-kb-backup-"
+                + DateTimeFormatter.ofPattern("yyyyMMdd-HHmm").withZone(ZoneId.systemDefault()).format(Instant.now()) + ".zip");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("知识库备份压缩包 (*.zip)", "*.zip"));
+        File file = chooser.showSaveDialog(getWindow());
+        if (file == null) return;
+
+        ctx.getBackgroundExecutor().submit(() -> {
+            try {
+                KnowledgeBackupService.BackupManifest m = ctx.getKnowledgeBackupService().exportBackup(file.toPath());
+                Platform.runLater(() -> UiDialogs.showInfo(getWindow(), "知识库备份完成",
+                        "已生成完整知识库 ZIP 备份",
+                        "文件：" + file.getAbsolutePath()
+                                + "\n手册数：" + m.entryCount()
+                                + " · 历史版本数：" + m.revisionCount()
+                                + " · 非敏感设置数：" + m.settingCount()
+                                + "\n安全承诺：备份中绝不包含服务器密码、私钥口令、API Key 或本地密钥库。"));
+            } catch (Exception e) {
+                Platform.runLater(() -> UiDialogs.showError(getWindow(), "知识库备份失败", e.getMessage(), e.toString()));
+            }
+        });
+    }
+
+    private void restoreKbZipBackup() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("选择要恢复的知识库备份 (ZIP)");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("知识库备份压缩包 (*.zip)", "*.zip"));
+        File file = chooser.showOpenDialog(getWindow());
+        if (file == null) return;
+
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
+        ctx.getBackgroundExecutor().submit(() -> {
+            try {
+                KnowledgeBackupPreview preview = ctx.getKnowledgeBackupService().inspectBackup(file.toPath());
+                Platform.runLater(() -> {
+                    String overlap = preview.overlappingEntryTitles().isEmpty()
+                            ? "无"
+                            : String.join("、", preview.overlappingEntryTitles().subList(0, Math.min(8, preview.overlappingEntryTitles().size())))
+                              + (preview.overlappingEntryTitles().size() > 8 ? " 等共 " + preview.overlappingEntryTitles().size() + " 篇" : "");
+                    boolean ok = UiDialogs.showConfirm(getWindow(),
+                            "确认从备份恢复知识库",
+                            "备份完整性校验通过（格式 v" + preview.formatVersion() + "，SHA-256 匹配）。确认恢复？",
+                            "备份时间：" + (preview.createdAt() == null ? "-" : fmt.format(preview.createdAt()))
+                                    + "\n备份包含：" + preview.backupEntryCount() + " 篇手册、" + preview.backupRevisionCount()
+                                    + " 条历史版本、" + preview.backupSettingCount() + " 项非敏感配置"
+                                    + "\n本机将被覆盖：" + preview.currentLocalEntryCount() + " 篇手册、" + preview.currentLocalRevisionCount() + " 条历史版本"
+                                    + "\n重叠手册标题：" + overlap
+                                    + "\n\n不会影响服务器配置、保存的密码/API Key 及上传记录。");
+                    if (!ok) return;
+                    ctx.getBackgroundExecutor().submit(() -> {
+                        try {
+                            KnowledgeBackupService.RestoreResult res = ctx.getKnowledgeBackupService().restoreBackup(file.toPath());
+                            Platform.runLater(() -> {
+                                notifyChanged();
+                                UiDialogs.showInfo(getWindow(), "恢复完成",
+                                        "已恢复 " + res.restoredEntries() + " 篇手册、" + res.restoredRevisions() + " 条历史版本",
+                                        "如已开启向量检索，请点击“重建向量索引”以恢复向量检索能力。");
+                            });
+                        } catch (Exception e) {
+                            Platform.runLater(() -> UiDialogs.showError(getWindow(), "恢复失败", e.getMessage(), e.toString()));
+                        }
+                    });
+                });
+            } catch (Exception e) {
+                Platform.runLater(() -> UiDialogs.showError(getWindow(), "备份校验失败", e.getMessage(), e.toString()));
+            }
         });
     }
 

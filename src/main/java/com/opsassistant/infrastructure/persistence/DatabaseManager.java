@@ -59,6 +59,10 @@ public class DatabaseManager {
         try (Connection conn = openConnection()) {
             conn.setAutoCommit(false);
             try (Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("DELETE FROM rag_missed_query");
+                stmt.executeUpdate("DELETE FROM rag_feedback");
+                stmt.executeUpdate("DELETE FROM upgrade_task");
+                stmt.executeUpdate("DELETE FROM knowledge_revision");
                 stmt.executeUpdate("DELETE FROM upload_job");
                 stmt.executeUpdate("DELETE FROM knowledge_chunk");
                 stmt.executeUpdate("DELETE FROM knowledge_entry");

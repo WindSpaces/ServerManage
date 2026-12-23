@@ -18,6 +18,10 @@ public class KnowledgeEntry {
     private Instant createdAt;
     private Instant updatedAt;
     private Instant lastVerifiedAt;
+    private Instant reviewDueAt;
+    private Integer reviewIntervalDays;
+    private String contentSha256 = "";
+    private int currentVersion = 1;
 
     public KnowledgeEntry() {
         this.id = UUID.randomUUID().toString();
@@ -63,6 +67,30 @@ public class KnowledgeEntry {
 
     public Instant getLastVerifiedAt() { return lastVerifiedAt; }
     public void setLastVerifiedAt(Instant lastVerifiedAt) { this.lastVerifiedAt = lastVerifiedAt; }
+
+    public Instant getReviewDueAt() { return reviewDueAt; }
+    public void setReviewDueAt(Instant reviewDueAt) { this.reviewDueAt = reviewDueAt; }
+
+    public Integer getReviewIntervalDays() { return reviewIntervalDays; }
+    public void setReviewIntervalDays(Integer reviewIntervalDays) { this.reviewIntervalDays = reviewIntervalDays; }
+
+    public String getContentSha256() { return contentSha256; }
+    public void setContentSha256(String contentSha256) { this.contentSha256 = contentSha256 == null ? "" : contentSha256; }
+
+    public int getCurrentVersion() { return currentVersion; }
+    public void setCurrentVersion(int currentVersion) { this.currentVersion = Math.max(1, currentVersion); }
+
+    /**
+     * Returns true when reviewDueAt has passed for a non-archived manual.
+     * Advisory only — NEVER mutates status to OUTDATED or ERROR.
+     */
+    public boolean isReviewDue(Instant now) {
+        if (reviewDueAt == null || status == KnowledgeStatus.ARCHIVED) {
+            return false;
+        }
+        Instant ref = now == null ? Instant.now() : now;
+        return !ref.isBefore(reviewDueAt);
+    }
 
     public String getSummary(int maxLen) {
         if (contentMarkdown == null || contentMarkdown.isBlank()) {
