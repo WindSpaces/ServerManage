@@ -3,6 +3,7 @@ package com.opsassistant.ui;
 import com.opsassistant.app.AppContext;
 import com.opsassistant.domain.server.ConnectionState;
 import com.opsassistant.domain.server.ServerProfile;
+import com.opsassistant.domain.wallpaper.AppearanceMode;
 import com.opsassistant.domain.wallpaper.WallpaperConfig;
 import com.opsassistant.infrastructure.browser.ChromeAppLauncher;
 import com.opsassistant.ui.component.UiDialogs;
@@ -37,9 +38,11 @@ public class MainWindow extends StackPane {
     private final BorderPane mainLayout = new BorderPane();
 
     private final Label serverBadge = new Label("未连接服务器");
+    private final Tooltip serverBadgeTooltip = new Tooltip("当前未连接服务器");
     private final Label remotePathLabel = new Label("");
     private final Button quickDisconnectBtn = new Button("断开");
     private final Label themeStatusLabel = new Label("当前外观：深色现代渐变");
+    private final Button focusModeBtn = new Button("🎯 专注模式");
     private final Button wallpaperBtn = new Button("✦ 壁纸工坊");
     private final Button themeToggleBtn = new Button("☀ 浅色模式");
 
@@ -81,17 +84,20 @@ public class MainWindow extends StackPane {
         }));
 
         this.knowledgeBaseView = new KnowledgeBaseView(ctx);
-        this.fileUploadView = new FileUploadView(ctx, dir -> Platform.runLater(() -> remotePathLabel.setText(dir)));
-        this.terminalView = new TerminalView(ctx);
+        this.fileUploadView = new FileUploadView(
+                ctx,
+                dir -> Platform.runLater(() -> remotePathLabel.setText(dir)),
+                () -> switchTo("servers"));
+        this.terminalView = new TerminalView(ctx, () -> switchTo("servers"));
         this.assistantView = new AssistantView(
                 ctx,
                 entryId -> {
                     switchTo("knowledge");
                     knowledgeBaseView.openEntryById(entryId);
                 },
-                (question, answerMd) -> {
+                (question, answerMd, validationNote, requireDraftOnly) -> {
                     switchTo("knowledge");
-                    knowledgeBaseView.startPrefilledFromAi(question, answerMd);
+                    knowledgeBaseView.startPrefilledFromAi(question, answerMd, validationNote, requireDraftOnly);
                 });
         this.serversView = new ServersView(ctx, () -> {
             fileUploadView.onServerConnected();
@@ -124,11 +130,15 @@ public class MainWindow extends StackPane {
             updateGlassOpacityStyle(cfg);
             syncThemeToggleText();
         }));
+        ctx.getWallpaperService().addAppearanceModeListener(mode -> Platform.runLater(() -> applyAppearanceMode(mode)));
         ThemeManager.addListener(theme -> Platform.runLater(() ->
                 updateGlassOpacityStyle(ctx.getWallpaperService().getConfig())));
+
         WallpaperConfig initialWp = ctx.getWallpaperService().getConfig();
+        AppearanceMode initialMode = ctx.getWallpaperService().getAppearanceMode();
+        wallpaperBackdrop.setFocusModeSuspended(initialMode == AppearanceMode.FOCUS);
         wallpaperBackdrop.applyConfig(initialWp);
-        updateGlassOpacityStyle(initialWp);
+        applyAppearanceMode(initialMode);
 
         ctx.getServerConnectionService().addStateListener((server, state) ->
                 Platform.runLater(() -> updateTopBarConnection(server, state)));
@@ -136,6 +146,25 @@ public class MainWindow extends StackPane {
 
         syncThemeToggleText();
         switchTo("servers");
+    }
+
+    private void applyAppearanceMode(AppearanceMode mode) {
+        boolean focus = mode == AppearanceMode.FOCUS;
+        wallpaperBackdrop.setFocusModeSuspended(focus);
+        if (focus) {
+            if (!getStyleClass().contains("focus-mode")) {
+                getStyleClass().add("focus-mode");
+            }
+            getStyleClass().remove("wallpaper-active");
+            setStyle("");
+        } else {
+            getStyleClass().remove("focus-mode");
+            WallpaperConfig cfg = ctx.getWallpaperService().getConfig();
+            if (cfg.hasActiveSource()) {
+                updateGlassOpacityStyle(cfg);
+            }
+        }
+        syncThemeToggleText();
     }
 
     private HBox buildFooterBar() {
@@ -148,6 +177,11 @@ public class MainWindow extends StackPane {
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
+
+        focusModeBtn.getStyleClass().add("focus-fab");
+        focusModeBtn.setMinWidth(Region.USE_PREF_SIZE);
+        focusModeBtn.setTooltip(new Tooltip("在“专注模式（高对比运维界面，暂停动态壁纸）”与“个性化模式（保留壁纸与玻璃拟态）”之间一键切换，不丢失配置与当前工作状态"));
+        focusModeBtn.setOnAction(e -> ctx.getWallpaperService().toggleAppearanceMode());
 
         wallpaperBtn.getStyleClass().add("wallpaper-fab");
         wallpaperBtn.setMinWidth(Region.USE_PREF_SIZE);
@@ -162,7 +196,7 @@ public class MainWindow extends StackPane {
             syncThemeToggleText();
         });
 
-        bar.getChildren().addAll(themeStatusLabel, spacer, wallpaperBtn, themeToggleBtn);
+        bar.getChildren().addAll(themeStatusLabel, spacer, focusModeBtn, wallpaperBtn, themeToggleBtn);
         return bar;
     }
 
@@ -187,7 +221,7 @@ public class MainWindow extends StackPane {
     }
 
     private void updateGlassOpacityStyle(WallpaperConfig cfg) {
-        if (cfg == null || !cfg.hasActiveSource()) {
+        if (ctx.getWallpaperService().isFocusMode() || cfg == null || !cfg.hasActiveSource()) {
             setStyle("");
             return;
         }
@@ -227,16 +261,25 @@ public class MainWindow extends StackPane {
     }
 
     public void syncThemeToggleText() {
+        boolean focus = ctx.getWallpaperService().isFocusMode();
         WallpaperConfig wp = ctx.getWallpaperService().getConfig();
-        String wpSuffix = wp.hasActiveSource() && !wp.getTitle().isBlank()
+        String modeLabel = focus ? "专注模式（高对比）" : "个性化模式";
+        String wpSuffix = (!focus && wp.hasActiveSource() && !wp.getTitle().isBlank())
                 ? "  ·  壁纸：" + wp.getTitle()
                 : "";
         if (ThemeManager.isDark()) {
-            themeStatusLabel.setText("外观：深色现代渐变模式" + wpSuffix);
+            themeStatusLabel.setText("外观：深色 · " + modeLabel + wpSuffix);
             themeToggleBtn.setText("☀ 切换浅色模式");
         } else {
-            themeStatusLabel.setText("外观：浅色天蓝办公模式" + wpSuffix);
+            themeStatusLabel.setText("外观：浅色 · " + modeLabel + wpSuffix);
             themeToggleBtn.setText("🌙 切换深色模式");
+        }
+        focusModeBtn.getStyleClass().remove("focus-fab-active");
+        if (focus) {
+            focusModeBtn.setText("🎯 专注模式：开");
+            focusModeBtn.getStyleClass().add("focus-fab-active");
+        } else {
+            focusModeBtn.setText("✦ 个性化模式");
         }
     }
 
@@ -258,6 +301,7 @@ public class MainWindow extends StackPane {
 
         serverBadge.getStyleClass().addAll("badge", "badge-disconnected");
         serverBadge.setMinWidth(Region.USE_PREF_SIZE);
+        serverBadge.setTooltip(serverBadgeTooltip);
         remotePathLabel.getStyleClass().add("muted-text");
         remotePathLabel.setMinWidth(0);
 
@@ -358,29 +402,57 @@ public class MainWindow extends StackPane {
 
     private void updateTopBarConnection(ServerProfile server, ConnectionState state) {
         serverBadge.getStyleClass().removeAll("badge-connected", "badge-disconnected", "badge-error", "badge-warning");
-        if (state == ConnectionState.CONNECTED && server != null) {
-            serverBadge.setText("[" + server.getName() + "] 已连接");
-            serverBadge.getStyleClass().add("badge-connected");
-            remotePathLabel.setText(ctx.getServerConnectionService().getCurrentRemoteDir());
-            quickDisconnectBtn.setVisible(true);
-            quickDisconnectBtn.setManaged(true);
-        } else if (state == ConnectionState.CONNECTING && server != null) {
-            serverBadge.setText("[" + server.getName() + "] 连接中...");
-            serverBadge.getStyleClass().add("badge-warning");
-            quickDisconnectBtn.setVisible(false);
-            quickDisconnectBtn.setManaged(false);
-        } else if (state == ConnectionState.ERROR) {
-            serverBadge.setText("连接异常");
-            serverBadge.getStyleClass().add("badge-error");
-            remotePathLabel.setText("");
-            quickDisconnectBtn.setVisible(false);
-            quickDisconnectBtn.setManaged(false);
-        } else {
-            serverBadge.setText("未连接服务器");
-            serverBadge.getStyleClass().add("badge-disconnected");
-            remotePathLabel.setText("");
-            quickDisconnectBtn.setVisible(false);
-            quickDisconnectBtn.setManaged(false);
+        String detail = ctx.getServerConnectionService().getLastStateDetail();
+        String srvPrefix = server != null ? "[" + server.getName() + "] " : "";
+        switch (state) {
+            case CONNECTED -> {
+                serverBadge.setText(srvPrefix + "已连接");
+                serverBadge.getStyleClass().add("badge-connected");
+                remotePathLabel.setText(ctx.getServerConnectionService().getCurrentRemoteDir());
+                quickDisconnectBtn.setVisible(true);
+                quickDisconnectBtn.setManaged(true);
+            }
+            case CONNECTING -> {
+                serverBadge.setText(srvPrefix + "连接中...");
+                serverBadge.getStyleClass().add("badge-warning");
+                quickDisconnectBtn.setVisible(false);
+                quickDisconnectBtn.setManaged(false);
+            }
+            case UNSTABLE -> {
+                serverBadge.setText(srvPrefix + "连接不稳定");
+                serverBadge.getStyleClass().add("badge-warning");
+                quickDisconnectBtn.setVisible(true);
+                quickDisconnectBtn.setManaged(true);
+            }
+            case AUTH_FAILED -> {
+                serverBadge.setText(srvPrefix + "认证失败");
+                serverBadge.getStyleClass().add("badge-error");
+                remotePathLabel.setText("");
+                quickDisconnectBtn.setVisible(false);
+                quickDisconnectBtn.setManaged(false);
+            }
+            case HOST_KEY_MISMATCH -> {
+                serverBadge.setText(srvPrefix + "主机指纹异常");
+                serverBadge.getStyleClass().add("badge-error");
+                remotePathLabel.setText("");
+                quickDisconnectBtn.setVisible(false);
+                quickDisconnectBtn.setManaged(false);
+            }
+            case ERROR -> {
+                serverBadge.setText(srvPrefix + "连接异常");
+                serverBadge.getStyleClass().add("badge-error");
+                remotePathLabel.setText("");
+                quickDisconnectBtn.setVisible(false);
+                quickDisconnectBtn.setManaged(false);
+            }
+            default -> {
+                serverBadge.setText("未连接服务器");
+                serverBadge.getStyleClass().add("badge-disconnected");
+                remotePathLabel.setText("");
+                quickDisconnectBtn.setVisible(false);
+                quickDisconnectBtn.setManaged(false);
+            }
         }
+        serverBadgeTooltip.setText(detail != null && !detail.isBlank() ? detail : state.getDisplayName());
     }
 }

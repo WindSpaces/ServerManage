@@ -42,13 +42,18 @@ public class MainApp extends Application {
         stage.setScene(scene);
 
         stage.setOnCloseRequest(event -> {
-            if (appContext.getFileUploadService().hasActiveTasks()) {
+            boolean hasUploads = appContext.getFileUploadService().hasActiveTasks();
+            boolean hasDownloads = appContext.getFileDownloadService().hasActiveDownloads();
+            if (hasUploads || hasDownloads) {
                 Alert confirm = new Alert(Alert.AlertType.CONFIRMATION);
                 confirm.initOwner(stage);
                 com.opsassistant.ui.component.UiDialogs.applyTheme(confirm.getDialogPane());
                 confirm.setTitle("确认退出");
-                confirm.setHeaderText("当前仍有正在进行的文件上传任务");
-                confirm.setContentText("退出应用将取消未完成的上传任务并清空当前会话凭据，确定要退出吗？");
+                String transferDesc = (hasUploads && hasDownloads)
+                        ? "文件上传与下载任务"
+                        : (hasUploads ? "文件上传任务" : "文件下载任务");
+                confirm.setHeaderText("当前仍有正在进行的" + transferDesc);
+                confirm.setContentText("退出应用将取消未完成的传输任务（仅清理临时文件，不会破坏已有原文件）并清空当前会话凭据，确定要退出吗？");
                 if (confirm.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) {
                     event.consume();
                     return;

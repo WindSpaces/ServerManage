@@ -5,10 +5,13 @@ import com.opsassistant.application.RagService;
 import com.opsassistant.application.ServerDirectoryDiscoveryService;
 import com.opsassistant.domain.ai.AiProviderProfile;
 import com.opsassistant.domain.ai.Citation;
+import com.opsassistant.domain.ai.CitationValidationResult;
+import com.opsassistant.domain.ai.CitationValidationStatus;
 import com.opsassistant.domain.ai.RagAnswer;
 import com.opsassistant.domain.ai.RagQueryRequest;
 import com.opsassistant.domain.ai.RagSearchMode;
 import com.opsassistant.domain.knowledge.KnowledgeEntry;
+import com.opsassistant.domain.knowledge.KnowledgeStatus;
 import com.opsassistant.domain.server.ConnectionState;
 import com.opsassistant.domain.server.ServerProfile;
 import com.opsassistant.infrastructure.ai.AiException;
@@ -34,6 +37,7 @@ import javafx.scene.control.Spinner;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.GridPane;
@@ -43,27 +47,36 @@ import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.Window;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 public class AssistantView extends VBox {
+    @FunctionalInterface
+    public interface SaveManualCallback {
+        void accept(String question, String answerMarkdown, String validationMetadataNote, boolean requireDraftOnly);
+    }
+
     private final AppContext ctx;
     private final Consumer<String> onOpenEntryById;
-    private final BiConsumer<String, String> onSaveAsManual;
+    private final SaveManualCallback onSaveAsManual;
 
     private final ComboBox<AiProviderProfile> chatProviderCombo = new ComboBox<>();
     private final Label modelSummaryLabel = new Label();
     private final TextField appFilterField = new TextField();
     private final TextField serverFilterField = new TextField();
     private final TextField versionFilterField = new TextField();
+    private final CheckBox includeDraftsCheck = new CheckBox("包含草稿（默认仅检索已验证手册）");
+    private final CheckBox includeOutdatedCheck = new CheckBox("包含已过时（回答将显示强警告）");
     private final TextArea questionArea = new TextArea();
     private final Button scanServerBtn = new Button("扫描当前服务器目录并入库");
     private final Button openGeminiContextBtn = new Button("✦ 带知识库上下文打开 Gemini");
+    private final Button openGeminiPlainBtn = new Button("仅打开 Gemini");
     private final Button sendBtn = new Button("发送提问");
     private final Button cancelBtn = new Button("取消");
 
@@ -82,7 +95,7 @@ public class AssistantView extends VBox {
 
     public AssistantView(AppContext ctx,
                          Consumer<String> onOpenEntryById,
-                         BiConsumer<String, String> onSaveAsManual) {
+                         SaveManualCallback onSaveAsManual) {
         this.ctx = ctx;
         this.onOpenEntryById = onOpenEntryById;
         this.onSaveAsManual = onSaveAsManual;
@@ -169,6 +182,13 @@ public class AssistantView extends VBox {
         HBox.setHgrow(versionFilterField, Priority.ALWAYS);
         HBox filters = new HBox(8, appFilterField, serverFilterField, versionFilterField);
 
+        includeDraftsCheck.setSelected(false);
+        includeDraftsCheck.setTooltip(new Tooltip("默认仅检索“已验证”手册；勾选后可将未验证草稿纳入参考，但不会被标记为已验证依据"));
+        includeOutdatedCheck.setSelected(false);
+        includeOutdatedCheck.setTooltip(new Tooltip("默认排除“已过时”记录；勾选后允许参考，并在回答顶部持续显示强警告"));
+        HBox scopeOptions = new HBox(14, includeDraftsCheck, includeOutdatedCheck);
+        scopeOptions.setAlignment(Pos.CENTER_LEFT);
+
         questionArea.setPromptText("输入升级问题，例如：如何把订单服务升级到 2.4.0？（对话仅在当前会话保留，不会自动写入知识库）");
         questionArea.setPrefRowCount(3);
         questionArea.setWrapText(true);
@@ -177,10 +197,18 @@ public class AssistantView extends VBox {
         scanServerBtn.setOnAction(e -> openServerDirectoryScanDialog());
 
         openGeminiContextBtn.getStyleClass().add("secondary-button");
+        openGeminiContextBtn.setDisable(true);
+        openGeminiContextBtn.setTooltip(new Tooltip("请先在上方输入问题，再将检索到的本机知识库上下文复制到剪贴板并打开 Gemini"));
         openGeminiContextBtn.setOnAction(e -> openGeminiWithKnowledgeContext());
 
+        openGeminiPlainBtn.getStyleClass().add("secondary-button");
+        openGeminiPlainBtn.setTooltip(new Tooltip("直接打开空白 Gemini 网页独立窗口（不读取、不复制任何知识库内容）"));
+        openGeminiPlainBtn.setOnAction(e -> openPlainGeminiWindow());
+
+        questionArea.textProperty().addListener((obs, o, n) -> updateGeminiContextButtonState());
+
         sendBtn.getStyleClass().add("primary-button");
-        sendBtn.setOnAction(e -> submitQuestion(false));
+        sendBtn.setOnAction(e -> submitQuestion(false, includeDraftsCheck.isSelected(), includeOutdatedCheck.isSelected()));
 
         cancelBtn.getStyleClass().add("secondary-button");
         cancelBtn.setDisable(true);
@@ -196,10 +224,10 @@ public class AssistantView extends VBox {
         Region actionSpacer = new Region();
         HBox.setHgrow(actionSpacer, Priority.ALWAYS);
 
-        HBox actions = new HBox(8, scanServerBtn, openGeminiContextBtn, actionSpacer, sendBtn, cancelBtn);
+        HBox actions = new HBox(8, scanServerBtn, openGeminiContextBtn, openGeminiPlainBtn, actionSpacer, sendBtn, cancelBtn);
         actions.setAlignment(Pos.CENTER_LEFT);
 
-        card.getChildren().addAll(filters, questionArea, actions);
+        card.getChildren().addAll(filters, scopeOptions, questionArea, actions);
         return card;
     }
 
@@ -224,9 +252,12 @@ public class AssistantView extends VBox {
         saveManualBtn.setOnAction(e -> {
             if (onSaveAsManual == null) return;
             if (lastAnswer != null) {
-                onSaveAsManual.accept(lastAnswer.question(), lastAnswer.answerMarkdown());
+                String validationNote = lastAnswer.citationValidation().toMetadataNote();
+                boolean requireDraftOnly = !lastAnswer.canSaveAsVerified();
+                onSaveAsManual.accept(lastAnswer.question(), lastAnswer.answerMarkdown(), validationNote, requireDraftOnly);
             } else if (lastStandaloneMarkdown != null) {
-                onSaveAsManual.accept(lastStandaloneQuestion, lastStandaloneMarkdown);
+                onSaveAsManual.accept(lastStandaloneQuestion, lastStandaloneMarkdown,
+                        "[来源：目录扫描/独立整理，默认保存为草稿]", true);
             }
         });
 
@@ -302,7 +333,7 @@ public class AssistantView extends VBox {
         });
     }
 
-    private void submitQuestion(boolean allowGeneralAdvice) {
+    private void submitQuestion(boolean allowGeneralAdvice, boolean includeDrafts, boolean includeOutdated) {
         String q = questionArea.getText().trim();
         if (q.isEmpty()) {
             UiDialogs.showError(getWindow(), "请输入问题", "请先输入您想查询的升级问题。", null);
@@ -314,7 +345,9 @@ public class AssistantView extends VBox {
                 appFilterField.getText().trim(),
                 serverFilterField.getText().trim(),
                 versionFilterField.getText().trim(),
-                allowGeneralAdvice
+                allowGeneralAdvice,
+                includeDrafts,
+                includeOutdated
         );
 
         setBusy(true, allowGeneralAdvice ? "正在请求模型通用建议..." : "正在检索本机知识库并生成回答...");
@@ -347,14 +380,63 @@ public class AssistantView extends VBox {
         if (ans.searchMode() == RagSearchMode.NO_KNOWLEDGE) {
             VBox warnBox = new VBox(8);
             warnBox.getStyleClass().add("banner-warning");
-            Label msg = new Label("⚠ 未检索到已验证知识：本机知识库中没有与此问题相关的记录，不会伪造引用。");
+
+            List<Citation> draftHits = ans.hiddenDraftCandidates();
+            List<Citation> outdatedHits = ans.hiddenOutdatedCandidates();
+            String bannerText;
+            if (!draftHits.isEmpty()) {
+                bannerText = "⚠ 未检索到已验证知识：发现 " + draftHits.size() + " 篇相关草稿（未经人工确认，默认不作为已验证依据）。";
+            } else if (!outdatedHits.isEmpty()) {
+                bannerText = "⚠ 未检索到已验证知识：仅发现 " + outdatedHits.size() + " 篇已过时记录，建议先人工复核后再使用。";
+            } else {
+                bannerText = "⚠ 未检索到已验证知识：本机知识库中没有与此问题相关的已验证记录，不会伪造引用。";
+            }
+            Label msg = new Label(bannerText);
             msg.setWrapText(true);
             msg.getStyleClass().add("warning-strong-text");
+
+            HBox actionRow = new HBox(8);
+            actionRow.setAlignment(Pos.CENTER_LEFT);
+            if (!draftHits.isEmpty()) {
+                Button viewDraftBtn = new Button("查看草稿");
+                viewDraftBtn.getStyleClass().add("secondary-button");
+                viewDraftBtn.setOnAction(e -> {
+                    if (onOpenEntryById != null) {
+                        onOpenEntryById.accept(draftHits.get(0).entryId());
+                    }
+                });
+                Button continueDraftBtn = new Button("以草稿为参考继续");
+                continueDraftBtn.getStyleClass().add("primary-button");
+                continueDraftBtn.setOnAction(e -> {
+                    includeDraftsCheck.setSelected(true);
+                    submitQuestion(false, true, includeOutdatedCheck.isSelected());
+                });
+                actionRow.getChildren().addAll(viewDraftBtn, continueDraftBtn);
+            }
+            if (!outdatedHits.isEmpty()) {
+                Button viewOutdatedBtn = new Button("查看已过时记录");
+                viewOutdatedBtn.getStyleClass().add("secondary-button");
+                viewOutdatedBtn.setOnAction(e -> {
+                    if (onOpenEntryById != null) {
+                        onOpenEntryById.accept(outdatedHits.get(0).entryId());
+                    }
+                });
+                Button continueOutdatedBtn = new Button("包含已过时继续");
+                continueOutdatedBtn.getStyleClass().add("secondary-button");
+                continueOutdatedBtn.setOnAction(e -> {
+                    includeOutdatedCheck.setSelected(true);
+                    submitQuestion(false, includeDraftsCheck.isSelected(), true);
+                });
+                actionRow.getChildren().addAll(viewOutdatedBtn, continueOutdatedBtn);
+            }
             Button askGeneralBtn = new Button("确认切换为“模型通用建议”");
             askGeneralBtn.getStyleClass().add("secondary-button");
-            askGeneralBtn.setOnAction(e -> submitQuestion(true));
-            warnBox.getChildren().addAll(msg, askGeneralBtn);
+            askGeneralBtn.setOnAction(e -> submitQuestion(true, includeDraftsCheck.isSelected(), includeOutdatedCheck.isSelected()));
+            actionRow.getChildren().add(askGeneralBtn);
+
+            warnBox.getChildren().addAll(msg, actionRow);
             modeBannerBox.getChildren().add(warnBox);
+            saveManualBtn.setText("保存为升级手册");
             saveManualBtn.setDisable(true);
         } else if (ans.searchMode() == RagSearchMode.GENERAL_ADVICE) {
             HBox warnBox = new HBox(8);
@@ -362,70 +444,187 @@ public class AssistantView extends VBox {
             warnBox.setAlignment(Pos.CENTER_LEFT);
             Label badge = new Label("未经本机知识库验证");
             badge.getStyleClass().addAll("badge", "badge-warning");
-            Label msg = new Label("当前为模型通用建议，无本机手册引用。操作验证后可点击下方按钮保存为个人升级手册。");
+            Label msg = new Label("当前为模型通用建议，无本机手册引用。操作验证后可先保存为草稿手册。");
             msg.setWrapText(true);
             warnBox.getChildren().addAll(badge, msg);
             modeBannerBox.getChildren().add(warnBox);
+            saveManualBtn.setText("保存为草稿手册");
             saveManualBtn.setDisable(false);
         } else {
-            HBox okBox = new HBox(8);
-            okBox.getStyleClass().add(ans.searchMode() == RagSearchMode.HYBRID ? "banner-verified" : "banner-info");
-            okBox.setAlignment(Pos.CENTER_LEFT);
-            Label badge = new Label(ans.searchMode() == RagSearchMode.HYBRID ? "本机知识库 · 混合检索" : "本机知识库 · 关键词检索");
-            badge.getStyleClass().addAll("badge", ans.searchMode() == RagSearchMode.HYBRID ? "badge-connected" : "badge-verified");
+            // 1. Outdated knowledge strong persistent alert
+            if (ans.includesOutdatedKnowledge()) {
+                HBox outdatedBox = new HBox(8);
+                outdatedBox.getStyleClass().add("banner-danger");
+                outdatedBox.setAlignment(Pos.CENTER_LEFT);
+                Label ob = new Label("⚠ 包含已过时知识");
+                ob.getStyleClass().addAll("badge", "badge-error");
+                Label om = new Label("本次回答参考了已标记为“已过时”的手册内容，请先在测试环境核实命令与路径后再使用。");
+                om.setWrapText(true);
+                outdatedBox.getChildren().addAll(ob, om);
+                modeBannerBox.getChildren().add(outdatedBox);
+            }
+
+            // 2. Deterministic citation validation alert (independent banner on failure / missing)
+            CitationValidationResult val = ans.citationValidation();
+            if (val.status() == CitationValidationStatus.INVALID_REFERENCE) {
+                HBox citeWarn = new HBox(8);
+                citeWarn.getStyleClass().add("banner-danger");
+                citeWarn.setAlignment(Pos.CENTER_LEFT);
+                Label cb = new Label("引用校验失败");
+                cb.getStyleClass().addAll("badge", "badge-error");
+                Label cm = new Label(String.join(" ", val.warnings()));
+                cm.setWrapText(true);
+                citeWarn.getChildren().addAll(cb, cm);
+                modeBannerBox.getChildren().add(citeWarn);
+            } else if (val.status() == CitationValidationStatus.NO_CITATIONS) {
+                HBox citeWarn = new HBox(8);
+                citeWarn.getStyleClass().add("banner-warning");
+                citeWarn.setAlignment(Pos.CENTER_LEFT);
+                Label cb = new Label("未按知识库格式提供引用");
+                cb.getStyleClass().addAll("badge", "badge-warning");
+                Label cm = new Label(String.join(" ", val.warnings()));
+                cm.setWrapText(true);
+                citeWarn.getChildren().addAll(cb, cm);
+                modeBannerBox.getChildren().add(citeWarn);
+            }
+
+            // 3. Primary status banner — ONLY verified when verifiedKnowledgeUsed == true
+            HBox statusBox = new HBox(8);
+            statusBox.setAlignment(Pos.CENTER_LEFT);
+            Label badge;
+            if (ans.verifiedKnowledgeUsed()) {
+                statusBox.getStyleClass().add(ans.searchMode() == RagSearchMode.HYBRID ? "banner-verified" : "banner-info");
+                badge = new Label(ans.searchMode() == RagSearchMode.HYBRID
+                        ? "本机已验证知识 · 混合检索"
+                        : "本机已验证知识 · 关键词检索");
+                badge.getStyleClass().addAll("badge", ans.searchMode() == RagSearchMode.HYBRID ? "badge-connected" : "badge-verified");
+            } else if (ans.includesDraftKnowledge()) {
+                statusBox.getStyleClass().add("banner-warning");
+                badge = new Label("未验证草稿参考（非已验证依据）");
+                badge.getStyleClass().addAll("badge", "badge-warning");
+            } else {
+                statusBox.getStyleClass().add("banner-warning");
+                badge = new Label("引用待核实（非已验证依据）");
+                badge.getStyleClass().addAll("badge", "badge-warning");
+            }
             Label msg = new Label((ans.noticeBanner() != null && !ans.noticeBanner().isBlank())
                     ? ans.noticeBanner()
-                    : "已基于本机知识库命中分块生成回答，右侧可查看并打开引用手册。");
+                    : "已基于本机检索分块生成回答，右侧可查看各来源真实状态。");
             msg.setWrapText(true);
-            okBox.getChildren().addAll(badge, msg);
-            modeBannerBox.getChildren().add(okBox);
+            statusBox.getChildren().addAll(badge, msg);
+            modeBannerBox.getChildren().add(statusBox);
+
+            // 4. Optional reminder if operational sections lacked citations despite VALID status
+            if (val.isValid() && !val.missingReferenceSections().isEmpty()) {
+                HBox secHint = new HBox(8);
+                secHint.getStyleClass().add("banner-warning");
+                secHint.setAlignment(Pos.CENTER_LEFT);
+                Label sb = new Label("引用覆盖提示");
+                sb.getStyleClass().addAll("badge", "badge-warning");
+                Label sm = new Label("以下关键操作章节未标注引用来源，请重点核对：" + String.join("、", val.missingReferenceSections()));
+                sm.setWrapText(true);
+                secHint.getChildren().addAll(sb, sm);
+                modeBannerBox.getChildren().add(secHint);
+            }
+
+            saveManualBtn.setText(ans.canSaveAsVerified() ? "保存为升级手册" : "保存为草稿手册");
             saveManualBtn.setDisable(false);
         }
 
         answerView.setMarkdown(ans.answerMarkdown());
 
         if (ans.citations().isEmpty()) {
-            Label none = new Label(ans.generalAdviceOnly()
-                    ? "无本机引用（当前为模型通用建议）"
-                    : "未命中任何本机升级手册");
-            none.getStyleClass().add("muted-text");
-            citationsBox.getChildren().add(none);
+            if (!ans.hiddenDraftCandidates().isEmpty() || !ans.hiddenOutdatedCandidates().isEmpty()) {
+                Label hdr = new Label("默认未参与回答的相关记录（点击可直接打开核对）：");
+                hdr.getStyleClass().add("muted-text");
+                hdr.setWrapText(true);
+                citationsBox.getChildren().add(hdr);
+                for (Citation c : ans.hiddenDraftCandidates()) {
+                    citationsBox.getChildren().add(buildCitationCard(c, 0, false));
+                }
+                for (Citation c : ans.hiddenOutdatedCandidates()) {
+                    citationsBox.getChildren().add(buildCitationCard(c, 0, false));
+                }
+            } else {
+                Label none = new Label(ans.generalAdviceOnly()
+                        ? "无本机引用（当前为模型通用建议）"
+                        : "未命中任何本机已验证升级手册");
+                none.getStyleClass().add("muted-text");
+                citationsBox.getChildren().add(none);
+            }
         } else {
+            Set<Integer> citedNums = new HashSet<>(ans.citationValidation().validReferenceNumbers());
             for (int i = 0; i < ans.citations().size(); i++) {
                 Citation c = ans.citations().get(i);
-                VBox card = new VBox(4);
-                card.getStyleClass().add("citation-card");
-
-                Label titleLbl = new Label("[REF-" + (i + 1) + "] [手册] " + c.entryTitle());
-                titleLbl.getStyleClass().add("citation-title");
-                titleLbl.setWrapText(true);
-
-                Label metaLbl = new Label("应用：" + c.appName()
-                        + "  |  章节：" + c.sectionTitle()
-                        + "  |  状态：" + c.entryStatus().getDisplayName());
-                metaLbl.getStyleClass().add("muted-text");
-                metaLbl.setWrapText(true);
-
-                String snippet = c.snippet().length() > 140 ? c.snippet().substring(0, 140) + "..." : c.snippet();
-                Label snippetLbl = new Label(snippet);
-                snippetLbl.setWrapText(true);
-                snippetLbl.getStyleClass().add("citation-snippet");
-
-                card.getChildren().addAll(titleLbl, metaLbl, snippetLbl);
-                card.setOnMouseClicked(e -> {
-                    if (onOpenEntryById != null) {
-                        onOpenEntryById.accept(c.entryId());
-                    }
-                });
-                citationsBox.getChildren().add(card);
+                int refIndex = i + 1;
+                citationsBox.getChildren().add(buildCitationCard(c, refIndex, citedNums.contains(refIndex)));
             }
         }
+    }
+
+    private VBox buildCitationCard(Citation c, int refIndex, boolean citedInBody) {
+        VBox card = new VBox(5);
+        card.getStyleClass().add("citation-card");
+
+        HBox topRow = new HBox(6);
+        topRow.setAlignment(Pos.CENTER_LEFT);
+        String prefix = refIndex > 0 ? "[REF-" + refIndex + "] " : "";
+        Label titleLbl = new Label(prefix + c.entryTitle());
+        titleLbl.getStyleClass().add("citation-title");
+        titleLbl.setWrapText(true);
+        HBox.setHgrow(titleLbl, Priority.ALWAYS);
+
+        Label statusBadge = new Label(formatCitationStatusLabel(c.entryStatus()));
+        statusBadge.getStyleClass().addAll("badge", statusBadgeStyleClass(c.entryStatus()));
+        statusBadge.setMinWidth(Region.USE_PREF_SIZE);
+        topRow.getChildren().addAll(titleLbl, statusBadge);
+
+        String citedTag = refIndex > 0 ? (citedInBody ? "  |  ✓ 正文已引用" : "  |  未在正文直接引用") : "";
+        Label metaLbl = new Label("应用：" + c.appName()
+                + "  |  章节：" + c.sectionTitle()
+                + citedTag);
+        metaLbl.getStyleClass().add("muted-text");
+        metaLbl.setWrapText(true);
+
+        String snippet = c.snippet().length() > 140 ? c.snippet().substring(0, 140) + "..." : c.snippet();
+        Label snippetLbl = new Label(snippet);
+        snippetLbl.setWrapText(true);
+        snippetLbl.getStyleClass().add("citation-snippet");
+
+        card.getChildren().addAll(topRow, metaLbl, snippetLbl);
+        card.setOnMouseClicked(e -> {
+            if (onOpenEntryById != null) {
+                onOpenEntryById.accept(c.entryId());
+            }
+        });
+        return card;
+    }
+
+    private String formatCitationStatusLabel(KnowledgeStatus status) {
+        if (status == null) return "未知";
+        return switch (status) {
+            case VERIFIED -> "已验证";
+            case DRAFT -> "未验证草稿";
+            case OUTDATED -> "已过时";
+            case ARCHIVED -> "已归档";
+        };
+    }
+
+    private String statusBadgeStyleClass(KnowledgeStatus status) {
+        if (status == null) return "badge-disconnected";
+        return switch (status) {
+            case VERIFIED -> "badge-connected";
+            case DRAFT -> "badge-warning";
+            case OUTDATED -> "badge-error";
+            case ARCHIVED -> "badge-disconnected";
+        };
     }
 
     private void setBusy(boolean busy, String message) {
         sendBtn.setDisable(busy);
         scanServerBtn.setDisable(busy || !ctx.getServerConnectionService().isConnected());
         cancelBtn.setDisable(!busy);
+        updateGeminiContextButtonState();
         statusLabel.setText(message);
     }
 
@@ -621,19 +820,45 @@ public class AssistantView extends VBox {
         }
     }
 
-    private void openGeminiWithKnowledgeContext() {
-        String q = questionArea.getText().trim();
-        if (q.isEmpty()) {
-            statusLabel.setText("正在通过 Chrome 独立应用窗口打开 Gemini 网页版...");
-            ctx.getBackgroundExecutor().submit(() -> {
-                ChromeAppLauncher.LaunchResult res = ctx.getChromeAppLauncher().openGeminiAppWindow();
-                Platform.runLater(() -> {
-                    statusLabel.setText(res.message());
-                    if (!res.success()) {
-                        UiDialogs.showError(getWindow(), "打开 Gemini 失败", res.message(), null);
-                    }
-                });
+    private void updateGeminiContextButtonState() {
+        boolean hasQuestion = questionArea.getText() != null && !questionArea.getText().trim().isEmpty();
+        boolean busy = sendBtn.isDisabled();
+        openGeminiContextBtn.setDisable(!hasQuestion || busy);
+        openGeminiContextBtn.setTooltip(new Tooltip(hasQuestion
+                ? "检索本机知识库并将上下文复制到剪贴板，然后打开 Gemini 独立窗口供您手动粘贴提问"
+                : "请先在上方输入问题，再使用“带知识库上下文打开 Gemini”（或点击右侧“仅打开 Gemini”）"));
+    }
+
+    private void openPlainGeminiWindow() {
+        statusLabel.setText("正在通过独立应用窗口打开 Gemini 网页版...");
+        ctx.getBackgroundExecutor().submit(() -> {
+            ChromeAppLauncher.LaunchResult res = ctx.getChromeAppLauncher().openGeminiAppWindow();
+            Platform.runLater(() -> {
+                statusLabel.setText(res.message());
+                if (!res.success()) {
+                    UiDialogs.showError(getWindow(), "打开 Gemini 失败", res.message(), null);
+                }
             });
+        });
+    }
+
+    private void openGeminiWithKnowledgeContext() {
+        String q = questionArea.getText() == null ? "" : questionArea.getText().trim();
+        if (q.isEmpty()) {
+            updateGeminiContextButtonState();
+            return;
+        }
+
+        boolean confirmed = UiDialogs.showConfirm(
+                getWindow(),
+                "确认复制知识库上下文到剪贴板",
+                "即将检索本机知识库并将提问上下文复制到系统剪贴板",
+                "安全与隐私提示：\n"
+                        + "1. 检索到的本机知识库片段与您的问题将被写入系统剪贴板。\n"
+                        + "2. 应用仅负责打开 Gemini 网页窗口，绝不自动粘贴或自动提交。\n"
+                        + "3. 当您在网页中按 Ctrl+V 粘贴并发送时，所粘贴内容会发送给外部网页服务，请先确认不含敏感凭据。\n\n"
+                        + "确定继续准备上下文并打开 Gemini 吗？");
+        if (!confirmed) {
             return;
         }
 
@@ -642,7 +867,9 @@ public class AssistantView extends VBox {
                 appFilterField.getText().trim(),
                 serverFilterField.getText().trim(),
                 versionFilterField.getText().trim(),
-                false
+                false,
+                includeDraftsCheck.isSelected(),
+                includeOutdatedCheck.isSelected()
         );
 
         openGeminiContextBtn.setDisable(true);
@@ -654,7 +881,7 @@ public class AssistantView extends VBox {
                 ChromeAppLauncher.LaunchResult launch = ctx.getChromeAppLauncher().openGeminiAppWindow();
 
                 Platform.runLater(() -> {
-                    openGeminiContextBtn.setDisable(false);
+                    updateGeminiContextButtonState();
                     ClipboardContent cc = new ClipboardContent();
                     cc.putString(pkg.promptText());
                     Clipboard.getSystemClipboard().setContent(cc);
@@ -667,7 +894,7 @@ public class AssistantView extends VBox {
                 });
             } catch (Exception e) {
                 Platform.runLater(() -> {
-                    openGeminiContextBtn.setDisable(false);
+                    updateGeminiContextButtonState();
                     statusLabel.setText("准备上下文失败：" + e.getMessage());
                     UiDialogs.showError(getWindow(), "准备知识库上下文失败", e.getMessage(), e.toString());
                 });
@@ -698,38 +925,13 @@ public class AssistantView extends VBox {
         saveManualBtn.setDisable(true);
 
         if (pkg.citations().isEmpty()) {
-            Label none = new Label("未命中本机升级手册（已在提示词中要求 Gemini 按通用建议输出并提示测试验证）。");
+            Label none = new Label("未命中本机已验证升级手册（已在提示词中要求 Gemini 按通用建议输出并提示测试验证）。");
             none.getStyleClass().add("muted-text");
             none.setWrapText(true);
             citationsBox.getChildren().add(none);
         } else {
             for (int i = 0; i < pkg.citations().size(); i++) {
-                Citation c = pkg.citations().get(i);
-                VBox card = new VBox(4);
-                card.getStyleClass().add("citation-card");
-
-                Label titleLbl = new Label("[REF-" + (i + 1) + "] [手册] " + c.entryTitle());
-                titleLbl.getStyleClass().add("citation-title");
-                titleLbl.setWrapText(true);
-
-                Label metaLbl = new Label("应用：" + c.appName()
-                        + "  |  章节：" + c.sectionTitle()
-                        + "  |  状态：" + c.entryStatus().getDisplayName());
-                metaLbl.getStyleClass().add("muted-text");
-                metaLbl.setWrapText(true);
-
-                String snippet = c.snippet().length() > 140 ? c.snippet().substring(0, 140) + "..." : c.snippet();
-                Label snippetLbl = new Label(snippet);
-                snippetLbl.setWrapText(true);
-                snippetLbl.getStyleClass().add("citation-snippet");
-
-                card.getChildren().addAll(titleLbl, metaLbl, snippetLbl);
-                card.setOnMouseClicked(e -> {
-                    if (onOpenEntryById != null) {
-                        onOpenEntryById.accept(c.entryId());
-                    }
-                });
-                citationsBox.getChildren().add(card);
+                citationsBox.getChildren().add(buildCitationCard(pkg.citations().get(i), i + 1, false));
             }
         }
     }
@@ -748,7 +950,7 @@ public class AssistantView extends VBox {
                     : "来自 Gemini 网页对话的升级记录";
         }
         if (onSaveAsManual != null) {
-            onSaveAsManual.accept(q, text);
+            onSaveAsManual.accept(q, text, "[来源：剪贴板保存，默认保存为草稿]", true);
         }
     }
 

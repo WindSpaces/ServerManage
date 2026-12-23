@@ -6,6 +6,8 @@ import com.opsassistant.domain.ai.AiProviderProfile;
 import com.opsassistant.domain.ai.AiProviderType;
 import com.opsassistant.domain.ai.RagAnswer;
 import com.opsassistant.domain.ai.RagQueryRequest;
+import com.opsassistant.domain.ai.RagSearchMode;
+import com.opsassistant.domain.knowledge.KnowledgeEntry;
 import com.opsassistant.domain.knowledge.KnowledgeSource;
 import com.opsassistant.domain.knowledge.KnowledgeStatus;
 import com.opsassistant.domain.server.AuthType;
@@ -69,12 +71,17 @@ class ServerDirectoryDiscoveryTest {
         mockAiServer.createContext("/v1/chat/completions", exchange -> {
             String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             capturedAiPrompt.set(reqBody);
-            String reply = "## 1. 服务器与扫描概览\\n服务器 gcp-prod-01 部署了 order-service。\\n\\n"
-                    + "## 2. 核心目录作用说明\\n"
-                    + "| 目录路径 | 主要作用 | 关键特征文件 |\\n| --- | --- | --- |\\n"
-                    + "| /opt/order-service/releases | 应用发布包存放目录 | app-2.4.0.jar |\\n"
-                    + "| /opt/order-service/config | 订单服务配置文件目录 | application.yml |\\n"
-                    + "| /opt/order-service/logs | 运行日志目录 | app.log |";
+            String reply;
+            if (reqBody.contains("<knowledge_chunk")) {
+                reply = "## 1. 简短结论\\n根据本机手册 [REF-1]，order-service 的配置位于 /opt/order-service/config，日志位于 /opt/order-service/logs。";
+            } else {
+                reply = "## 1. 服务器与扫描概览\\n服务器 gcp-prod-01 部署了 order-service。\\n\\n"
+                        + "## 2. 核心目录作用说明\\n"
+                        + "| 目录路径 | 主要作用 | 关键特征文件 |\\n| --- | --- | --- |\\n"
+                        + "| /opt/order-service/releases | 应用发布包存放目录 | app-2.4.0.jar |\\n"
+                        + "| /opt/order-service/config | 订单服务配置文件目录 | application.yml |\\n"
+                        + "| /opt/order-service/logs | 运行日志目录 | app.log |";
+            }
             byte[] bytes = ("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"" + reply + "\"}}]}")
                     .getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
@@ -141,16 +148,49 @@ class ServerDirectoryDiscoveryTest {
         assertEquals(KnowledgeSource.AI_REFINED, result.savedEntry().getSource());
         assertTrue(result.chunkCount() >= 2);
 
-        // 3. Verify immediately retrievable by RAG filtered by server tag!
-        RagAnswer ragAnswer = ctx.getRagService().ask(new RagQueryRequest(
+        // 3. P0-3 contract: DRAFT created by server discovery must NOT be returned as verified knowledge by default
+        RagAnswer defaultQuery = ctx.getRagService().ask(new RagQueryRequest(
                 "order-service 的配置文件和日志在哪个目录？",
                 null,
                 "gcp-prod-01",
                 null,
                 false
         ));
-        assertTrue(ragAnswer.verifiedKnowledgeUsed());
-        assertFalse(ragAnswer.citations().isEmpty());
-        assertEquals(result.savedEntry().getId(), ragAnswer.citations().get(0).entryId());
+        assertEquals(RagSearchMode.NO_KNOWLEDGE, defaultQuery.searchMode());
+        assertFalse(defaultQuery.verifiedKnowledgeUsed(), "Auto-scanned DRAFT must NEVER be treated as verified by default");
+        assertTrue(defaultQuery.citations().isEmpty());
+        assertFalse(defaultQuery.hiddenDraftCandidates().isEmpty(), "Should inform user about matching hidden draft");
+        assertEquals(result.savedEntry().getId(), defaultQuery.hiddenDraftCandidates().get(0).entryId());
+
+        // 4. Explicit opt-in includeDrafts=true can reference the draft, but verifiedKnowledgeUsed MUST remain false
+        RagAnswer draftOptIn = ctx.getRagService().ask(new RagQueryRequest(
+                "order-service 的配置文件和日志在哪个目录？",
+                null,
+                "gcp-prod-01",
+                null,
+                false,
+                true,
+                false
+        ));
+        assertFalse(draftOptIn.citations().isEmpty());
+        assertEquals(result.savedEntry().getId(), draftOptIn.citations().get(0).entryId());
+        assertFalse(draftOptIn.verifiedKnowledgeUsed(), "Answer based on DRAFT must NEVER claim verifiedKnowledgeUsed=true");
+        assertTrue(draftOptIn.includesDraftKnowledge());
+
+        // 5. After manual verification (DRAFT -> VERIFIED), default RAG returns verifiedKnowledgeUsed=true
+        KnowledgeEntry verifiedEntry = result.savedEntry();
+        verifiedEntry.setStatus(KnowledgeStatus.VERIFIED);
+        ctx.getKnowledgeService().saveEntry(verifiedEntry);
+
+        RagAnswer afterVerify = ctx.getRagService().ask(new RagQueryRequest(
+                "order-service 的配置文件和日志在哪个目录？",
+                null,
+                "gcp-prod-01",
+                null,
+                false
+        ));
+        assertTrue(afterVerify.verifiedKnowledgeUsed());
+        assertFalse(afterVerify.citations().isEmpty());
+        assertEquals(verifiedEntry.getId(), afterVerify.citations().get(0).entryId());
     }
 }

@@ -47,6 +47,11 @@ public class TerminalView extends VBox {
             DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
 
     private final AppContext ctx;
+    private final Runnable onNavigateToServers;
+
+    private final HBox connectionBanner = new HBox(10);
+    private final Label connectionBannerLabel = new Label();
+    private final Button goToServersBtn = new Button("前往服务器连接 →");
 
     // --- Real-time Server Metrics Monitor Widgets ---
     private final Label monitorBadge = new Label("未连接");
@@ -102,29 +107,38 @@ public class TerminalView extends VBox {
     private ServerMetricsMonitorService.MetricsUpdate lastMetricsUpdate;
 
     public TerminalView(AppContext ctx) {
+        this(ctx, null);
+    }
+
+    public TerminalView(AppContext ctx, Runnable onNavigateToServers) {
         this.ctx = ctx;
+        this.onNavigateToServers = onNavigateToServers;
 
         setSpacing(10);
         setPadding(new Insets(14, 16, 12, 16));
 
+        buildConnectionBanner();
         VBox metricsCard = buildMetricsPanel();
         HBox toolbar = buildToolbar();
         VBox terminalCard = buildTerminalCard();
         VBox.setVgrow(terminalCard, Priority.ALWAYS);
 
-        getChildren().addAll(metricsCard, toolbar, terminalCard);
+        getChildren().addAll(connectionBanner, metricsCard, toolbar, terminalCard);
 
         ctx.getServerConnectionService().addStateListener((server, state) -> Platform.runLater(() -> {
-            if (state != ConnectionState.CONNECTED) {
+            if (!state.isOperational()) {
                 closeShellSilently();
                 updateUiState(false);
-                statusLabel.setText("服务器连接已断开，终端会话已关闭。");
+                statusLabel.setText("当前未连接服务器（" + state.getDisplayName() + "），终端会话已关闭。");
             } else {
                 updateUiState(isShellOpen());
-                if (server != null && !isShellOpen()) {
+                if (state == ConnectionState.CONNECTED && server != null && !isShellOpen()) {
                     statusLabel.setText("已连接到 " + server.getName() + "，正在实时采集状态，点击“打开 / 重连终端”启动交互式 Shell。");
+                } else if (state == ConnectionState.UNSTABLE) {
+                    statusLabel.setText("⚠ 检测到服务器连接不稳定，正在监测连接健康状态...");
                 }
             }
+            syncConnectionBanner(state);
         }));
 
         ctx.getServerMetricsMonitorService().addListener(update ->
@@ -132,6 +146,65 @@ public class TerminalView extends VBox {
         ThemeManager.addListener(theme -> Platform.runLater(this::drawBandwidthSparkline));
 
         updateUiState(false);
+        syncConnectionBanner(ctx.getServerConnectionService().getConnectionState());
+    }
+
+    private void buildConnectionBanner() {
+        connectionBanner.getStyleClass().add("banner-warning");
+        connectionBanner.setAlignment(Pos.CENTER_LEFT);
+        connectionBannerLabel.setWrapText(true);
+        HBox.setHgrow(connectionBannerLabel, Priority.ALWAYS);
+
+        goToServersBtn.getStyleClass().add("primary-button");
+        goToServersBtn.setMinWidth(Region.USE_PREF_SIZE);
+        goToServersBtn.setOnAction(e -> {
+            if (onNavigateToServers != null) {
+                onNavigateToServers.run();
+            }
+        });
+        connectionBanner.getChildren().addAll(connectionBannerLabel, goToServersBtn);
+    }
+
+    private void syncConnectionBanner(ConnectionState state) {
+        boolean operational = state != null && state.isOperational() && ctx.getServerConnectionService().isConnected();
+        Tooltip monitorTip = operational ? null : new Tooltip("当前未连接服务器，请先前往“服务器”页面建立连接");
+        intervalCombo.setDisable(!operational);
+        pauseMonitorBtn.setDisable(!operational);
+        refreshMonitorBtn.setDisable(!operational);
+        openBtn.setTooltip(operational ? null : monitorTip);
+        commandField.setTooltip(operational ? null : monitorTip);
+        sendBtn.setTooltip(operational ? null : monitorTip);
+
+        connectionBanner.getStyleClass().removeAll("banner-warning", "banner-danger", "banner-info");
+        if (state == ConnectionState.CONNECTED && operational) {
+            connectionBanner.setVisible(false);
+            connectionBanner.setManaged(false);
+        } else if (state == ConnectionState.UNSTABLE) {
+            connectionBanner.getStyleClass().add("banner-warning");
+            connectionBannerLabel.setText("⚠ 当前 SSH 连接不稳定：" + ctx.getServerConnectionService().getLastStateDetail());
+            goToServersBtn.setVisible(onNavigateToServers != null);
+            goToServersBtn.setManaged(onNavigateToServers != null);
+            connectionBanner.setVisible(true);
+            connectionBanner.setManaged(true);
+        } else if (state == ConnectionState.CONNECTING) {
+            connectionBanner.getStyleClass().add("banner-info");
+            connectionBannerLabel.setText("⏳ " + ctx.getServerConnectionService().getLastStateDetail());
+            goToServersBtn.setVisible(false);
+            goToServersBtn.setManaged(false);
+            connectionBanner.setVisible(true);
+            connectionBanner.setManaged(true);
+        } else {
+            boolean isAuthOrKey = state == ConnectionState.AUTH_FAILED || state == ConnectionState.HOST_KEY_MISMATCH;
+            connectionBanner.getStyleClass().add(isAuthOrKey ? "banner-danger" : "banner-warning");
+            String detail = ctx.getServerConnectionService().getLastStateDetail();
+            connectionBannerLabel.setText((isAuthOrKey ? "⛔ " : "⚠ ")
+                    + "当前未连接服务器（" + (state == null ? "未连接" : state.getDisplayName())
+                    + "）：交互式终端与实时监控已禁用。" + (detail != null && !detail.isBlank() ? " 原因：" + detail : ""));
+            goToServersBtn.setVisible(onNavigateToServers != null);
+            goToServersBtn.setManaged(onNavigateToServers != null);
+            connectionBanner.setVisible(true);
+            connectionBanner.setManaged(true);
+        }
     }
 
     private VBox buildMetricsPanel() {

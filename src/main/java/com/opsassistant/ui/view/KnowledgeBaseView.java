@@ -8,12 +8,13 @@ import com.opsassistant.domain.knowledge.KnowledgeStatus;
 import com.opsassistant.domain.knowledge.UpgradeTemplate;
 import com.opsassistant.infrastructure.document.DocumentParser;
 import com.opsassistant.infrastructure.document.ParsedDocument;
+import com.opsassistant.infrastructure.persistence.AppSettingRepository;
 import com.opsassistant.ui.component.EditorSubPanel;
 import com.opsassistant.ui.component.FrostedComboPopup;
 import com.opsassistant.ui.component.MarkdownView;
 import com.opsassistant.ui.component.UiDialogs;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
-import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
@@ -25,22 +26,28 @@ import javafx.scene.control.ComboBox;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
+import javafx.scene.control.ListView;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.SplitPane;
-import javafx.scene.control.TableColumn;
-import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.ToggleButton;
+import javafx.scene.control.Tooltip;
 import javafx.scene.input.Dragboard;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyCodeCombination;
+import javafx.scene.input.KeyCombination;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.input.TransferMode;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 import javafx.stage.Window;
+import javafx.util.Duration;
 
 import java.io.File;
 import java.nio.file.Path;
@@ -57,9 +64,18 @@ public class KnowledgeBaseView extends VBox {
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
 
+    private static final double DEFAULT_SPLIT_DIVIDER = 0.38;
+    private static final double MIN_SPLIT_DIVIDER = 0.24;
+    private static final double MAX_SPLIT_DIVIDER = 0.62;
+
     private final AppContext ctx;
     private final ObservableList<KnowledgeEntry> entryItems = FXCollections.observableArrayList();
-    private final TableView<KnowledgeEntry> table = new TableView<>(entryItems);
+    private final ListView<KnowledgeEntry> entryListView = new ListView<>(entryItems);
+    private final SplitPane splitPane = new SplitPane();
+    private VBox listPane;
+    private double savedDividerPos = DEFAULT_SPLIT_DIVIDER;
+    private boolean applyingDivider = false;
+    private final PauseTransition dividerSaveDebounce = new PauseTransition(Duration.millis(260));
 
     private final HBox rebuildBanner = new HBox(10);
     private final TextField keywordField = new TextField();
@@ -70,9 +86,10 @@ public class KnowledgeBaseView extends VBox {
     private EditorSubPanel editorSubPanel;
     private KnowledgeEntry editingEntry;
     private boolean isNewDraft = false;
+    private boolean forceDraftOnlyOnSave = false;
     private boolean loadingForm = false;
     private boolean dirty = false;
-    private boolean suppressTableSelection = false;
+    private boolean suppressListSelection = false;
 
     private final TextField titleField = new TextField();
     private final TextField appNameField = new TextField();
@@ -101,6 +118,9 @@ public class KnowledgeBaseView extends VBox {
         buildRebuildBanner();
         HBox searchBar = buildSearchBar();
 
+        this.savedDividerPos = loadSavedDividerPosition();
+        this.dividerSaveDebounce.setOnFinished(e -> persistDividerPosition(savedDividerPos));
+
         VBox editorBody = buildEditorBody();
         this.editorSubPanel = new EditorSubPanel(
                 "未打开任何升级手册",
@@ -111,18 +131,84 @@ public class KnowledgeBaseView extends VBox {
                 this::requestCloseEditor
         );
 
-        SplitPane split = new SplitPane();
-        VBox.setVgrow(split, Priority.ALWAYS);
-        split.getItems().addAll(buildTablePane(), editorSubPanel);
-        split.setDividerPositions(0.42);
+        this.listPane = buildListPane();
+        VBox.setVgrow(splitPane, Priority.ALWAYS);
+        // P1-2: When no manual is selected, list spans full width without wasting half the viewport
+        splitPane.getItems().setAll(listPane);
 
         statusLabel.getStyleClass().add("muted-text");
 
-        getChildren().addAll(pageTitle, rebuildBanner, searchBar, split, statusLabel);
+        getChildren().addAll(pageTitle, rebuildBanner, searchBar, splitPane, statusLabel);
         installFileDropImport();
         installDirtyTracking();
+        installKeyboardShortcuts();
 
         refreshEntries();
+    }
+
+    private double loadSavedDividerPosition() {
+        try {
+            return ctx.getAppSettingRepository().get(AppSettingRepository.KEY_KB_SPLIT_DIVIDER)
+                    .map(Double::parseDouble)
+                    .map(v -> Math.max(MIN_SPLIT_DIVIDER, Math.min(MAX_SPLIT_DIVIDER, v)))
+                    .orElse(DEFAULT_SPLIT_DIVIDER);
+        } catch (Exception e) {
+            return DEFAULT_SPLIT_DIVIDER;
+        }
+    }
+
+    private void persistDividerPosition(double pos) {
+        double clamped = Math.max(MIN_SPLIT_DIVIDER, Math.min(MAX_SPLIT_DIVIDER, pos));
+        ctx.getBackgroundExecutor().submit(() ->
+                ctx.getAppSettingRepository().set(AppSettingRepository.KEY_KB_SPLIT_DIVIDER, String.format(java.util.Locale.ROOT, "%.4f", clamped)));
+    }
+
+    private void showEditorPane() {
+        if (!splitPane.getItems().contains(editorSubPanel)) {
+            splitPane.getItems().setAll(listPane, editorSubPanel);
+            applyingDivider = true;
+            Platform.runLater(() -> {
+                try {
+                    if (splitPane.getDividers().size() == 1) {
+                        var divider = splitPane.getDividers().get(0);
+                        divider.setPosition(savedDividerPos);
+                        divider.positionProperty().addListener((obs, o, n) -> {
+                            if (!applyingDivider && splitPane.getItems().size() == 2 && n != null) {
+                                savedDividerPos = Math.max(MIN_SPLIT_DIVIDER, Math.min(MAX_SPLIT_DIVIDER, n.doubleValue()));
+                                dividerSaveDebounce.playFromStart();
+                            }
+                        });
+                    }
+                } finally {
+                    applyingDivider = false;
+                }
+            });
+        }
+    }
+
+    private void hideEditorPane() {
+        if (splitPane.getItems().contains(editorSubPanel)) {
+            splitPane.getItems().setAll(listPane);
+        }
+    }
+
+    private void installKeyboardShortcuts() {
+        KeyCombination saveShortcut = new KeyCodeCombination(KeyCode.S, KeyCombination.CONTROL_DOWN);
+        KeyCombination newShortcut = new KeyCodeCombination(KeyCode.N, KeyCombination.CONTROL_DOWN);
+        addEventFilter(KeyEvent.KEY_PRESSED, event -> {
+            if (saveShortcut.match(event)) {
+                if (editorSubPanel.isOpen()) {
+                    saveCurrentEntry(null);
+                    event.consume();
+                }
+            } else if (newShortcut.match(event)) {
+                requestNewBlankEntry();
+                event.consume();
+            } else if (event.getCode() == KeyCode.ESCAPE && editorSubPanel.isOpen()) {
+                requestCloseEditor();
+                event.consume();
+            }
+        });
     }
 
     private void installDirtyTracking() {
@@ -207,50 +293,104 @@ public class KnowledgeBaseView extends VBox {
         return bar;
     }
 
-    @SuppressWarnings("unchecked")
-    private VBox buildTablePane() {
+    private VBox buildListPane() {
         VBox box = new VBox(8);
         box.setPadding(new Insets(10));
         box.getStyleClass().add("card");
+        box.setMinWidth(320);
 
-        TableColumn<KnowledgeEntry, String> titleCol = new TableColumn<>("标题");
-        titleCol.setCellValueFactory(c -> new SimpleStringProperty(c.getValue().getTitle()));
-        titleCol.setPrefWidth(160);
+        entryListView.getStyleClass().add("kb-card-list");
+        entryListView.setPlaceholder(new Label("暂无升级手册，点击“+ 新建升级手册”或拖拽文档导入（支持键盘 ↑/↓ 选择、Enter 打开、Ctrl+S 保存、Esc 关闭）"));
+        entryListView.setCellFactory(lv -> new ListCell<>() {
+            private final VBox card = new VBox(5);
+            private final HBox row1 = new HBox(8);
+            private final Label titleLbl = new Label();
+            private final Label statusBadge = new Label();
+            private final HBox row2 = new HBox(10);
+            private final Label metaLbl = new Label();
+            private final Region spacer = new Region();
+            private final Label timeLbl = new Label();
+            private final Tooltip fullInfoTip = new Tooltip();
 
-        TableColumn<KnowledgeEntry, String> appCol = new TableColumn<>("应用名");
-        appCol.setCellValueFactory(c -> new SimpleStringProperty(c.getValue().getAppName()));
-        appCol.setPrefWidth(100);
+            {
+                card.setPadding(new Insets(4, 6, 4, 6));
+                card.maxWidthProperty().bind(lv.widthProperty().subtract(30));
 
-        TableColumn<KnowledgeEntry, String> verCol = new TableColumn<>("版本");
-        verCol.setCellValueFactory(c -> new SimpleStringProperty(
-                c.getValue().getApplicableVersion() == null ? "" : c.getValue().getApplicableVersion()));
-        verCol.setPrefWidth(65);
+                row1.setAlignment(Pos.CENTER_LEFT);
+                titleLbl.getStyleClass().add("kb-card-title");
+                titleLbl.setMinWidth(0);
+                titleLbl.setMaxWidth(Double.MAX_VALUE);
+                HBox.setHgrow(titleLbl, Priority.ALWAYS);
 
-        TableColumn<KnowledgeEntry, String> statusCol = new TableColumn<>("状态");
-        statusCol.setCellValueFactory(c -> new SimpleStringProperty(c.getValue().getStatus().getDisplayName()));
-        statusCol.setPrefWidth(65);
+                statusBadge.getStyleClass().add("badge");
+                statusBadge.setMinWidth(Region.USE_PREF_SIZE);
+                row1.getChildren().addAll(titleLbl, statusBadge);
 
-        TableColumn<KnowledgeEntry, String> timeCol = new TableColumn<>("更新时间");
-        timeCol.setCellValueFactory(c -> new SimpleStringProperty(TIME_FMT.format(c.getValue().getUpdatedAt())));
-        timeCol.setPrefWidth(115);
+                row2.setAlignment(Pos.CENTER_LEFT);
+                metaLbl.getStyleClass().add("kb-card-meta");
+                metaLbl.setMinWidth(0);
+                metaLbl.setMaxWidth(Double.MAX_VALUE);
+                HBox.setHgrow(metaLbl, Priority.ALWAYS);
 
-        table.getColumns().setAll(titleCol, appCol, verCol, statusCol, timeCol);
-        table.setPlaceholder(new Label("暂无升级手册，点击“新建升级手册”或在知识助手中保存"));
-        table.getSelectionModel().selectedItemProperty().addListener((obs, oldSel, newSel) -> {
-            if (suppressTableSelection || newSel == null) return;
-            if (editorSubPanel.isOpen() && !isNewDraft && editingEntry != null
-                    && editingEntry.getId().equals(newSel.getId())) {
-                return;
+                HBox.setHgrow(spacer, Priority.SOMETIMES);
+                timeLbl.getStyleClass().add("kb-card-meta");
+                timeLbl.setMinWidth(Region.USE_PREF_SIZE);
+                row2.getChildren().addAll(metaLbl, spacer, timeLbl);
+
+                card.getChildren().addAll(row1, row2);
             }
-            guardUnsavedThen(
-                    () -> {
-                        isNewDraft = false;
-                        editorSubPanel.openWithTransition(false, newSel.getTitle(), () -> loadIntoEditor(newSel));
-                    },
-                    () -> restoreTableSelection(oldSel)
-            );
+
+            @Override
+            protected void updateItem(KnowledgeEntry item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setGraphic(null);
+                    setText(null);
+                    setTooltip(null);
+                    return;
+                }
+                String title = item.getTitle() == null ? "未命名手册" : item.getTitle();
+                String app = (item.getAppName() == null || item.getAppName().isBlank()) ? "未分类" : item.getAppName();
+                String ver = (item.getApplicableVersion() == null || item.getApplicableVersion().isBlank())
+                        ? "" : " · v" + item.getApplicableVersion();
+                String tags = (item.getServerTags() == null || item.getServerTags().isEmpty())
+                        ? "" : " · 标签: " + String.join(", ", item.getServerTags());
+                String timeText = item.getUpdatedAt() == null ? "-" : TIME_FMT.format(item.getUpdatedAt());
+
+                titleLbl.setText(title);
+                statusBadge.setText(item.getStatus().getDisplayName());
+                statusBadge.getStyleClass().removeAll("badge-connected", "badge-warning", "badge-error", "badge-disconnected");
+                statusBadge.getStyleClass().add(switch (item.getStatus()) {
+                    case VERIFIED -> "badge-connected";
+                    case DRAFT -> "badge-warning";
+                    case OUTDATED -> "badge-error";
+                    case ARCHIVED -> "badge-disconnected";
+                });
+                metaLbl.setText("应用：" + app + ver + tags);
+                timeLbl.setText("更新：" + timeText);
+
+                fullInfoTip.setText(title + "\n应用：" + app + ver + tags + "\n状态：" + item.getStatus().getDisplayName() + "\n更新：" + timeText);
+                setTooltip(fullInfoTip);
+                setGraphic(card);
+            }
         });
-        VBox.setVgrow(table, Priority.ALWAYS);
+
+        entryListView.getSelectionModel().selectedItemProperty().addListener((obs, oldSel, newSel) -> {
+            if (suppressListSelection || newSel == null) return;
+            openSelectedManual(newSel, oldSel, false);
+        });
+
+        // Keyboard navigation: Enter/Space opens and moves focus into editor
+        entryListView.setOnKeyPressed(event -> {
+            if (event.getCode() == KeyCode.ENTER || event.getCode() == KeyCode.SPACE) {
+                KnowledgeEntry sel = entryListView.getSelectionModel().getSelectedItem();
+                if (sel != null) {
+                    openSelectedManual(sel, sel, true);
+                    event.consume();
+                }
+            }
+        });
+        VBox.setVgrow(entryListView, Priority.ALWAYS);
 
         Button archiveBtn = new Button("归档选中");
         archiveBtn.getStyleClass().add("secondary-button");
@@ -260,9 +400,40 @@ public class KnowledgeBaseView extends VBox {
         deleteBtn.getStyleClass().add("danger-button");
         deleteBtn.setOnAction(e -> deleteSelected());
 
-        HBox bottomBar = new HBox(8, archiveBtn, deleteBtn);
-        box.getChildren().addAll(table, bottomBar);
+        Region bottomSpacer = new Region();
+        HBox.setHgrow(bottomSpacer, Priority.ALWAYS);
+        Label shortcutHint = new Label("快捷键：↑/↓ 选择 · Enter 打开 · Ctrl+S 保存 · Esc 关闭");
+        shortcutHint.getStyleClass().add("muted-text");
+        shortcutHint.setMinWidth(0);
+
+        HBox bottomBar = new HBox(8, archiveBtn, deleteBtn, bottomSpacer, shortcutHint);
+        bottomBar.setAlignment(Pos.CENTER_LEFT);
+        box.getChildren().addAll(entryListView, bottomBar);
         return box;
+    }
+
+    private void openSelectedManual(KnowledgeEntry target, KnowledgeEntry fallbackSelection, boolean focusEditor) {
+        if (editorSubPanel.isOpen() && !isNewDraft && editingEntry != null
+                && editingEntry.getId().equals(target.getId())) {
+            if (focusEditor) {
+                titleField.requestFocus();
+            }
+            return;
+        }
+        guardUnsavedThen(
+                () -> {
+                    isNewDraft = false;
+                    forceDraftOnlyOnSave = false;
+                    showEditorPane();
+                    editorSubPanel.openWithTransition(false, target.getTitle(), () -> {
+                        loadIntoEditor(target);
+                        if (focusEditor) {
+                            titleField.requestFocus();
+                        }
+                    });
+                },
+                () -> restoreListSelection(fallbackSelection)
+        );
     }
 
     private VBox buildEditorBody() {
@@ -377,34 +548,36 @@ public class KnowledgeBaseView extends VBox {
         onProceed.run();
     }
 
-    private void restoreTableSelection(KnowledgeEntry previous) {
+    private void restoreListSelection(KnowledgeEntry previous) {
         Platform.runLater(() -> {
-            suppressTableSelection = true;
+            suppressListSelection = true;
             try {
                 if (previous != null && !isNewDraft) {
-                    table.getSelectionModel().select(previous);
+                    entryListView.getSelectionModel().select(previous);
                 } else {
-                    table.getSelectionModel().clearSelection();
+                    entryListView.getSelectionModel().clearSelection();
                 }
             } finally {
-                suppressTableSelection = false;
+                suppressListSelection = false;
             }
         });
     }
 
     private void requestNewBlankEntry() {
         guardUnsavedThen(() -> {
-            suppressTableSelection = true;
+            suppressListSelection = true;
             try {
-                table.getSelectionModel().clearSelection();
+                entryListView.getSelectionModel().clearSelection();
             } finally {
-                suppressTableSelection = false;
+                suppressListSelection = false;
             }
             isNewDraft = true;
+            forceDraftOnlyOnSave = false;
             KnowledgeEntry entry = new KnowledgeEntry();
             entry.setStatus(KnowledgeStatus.DRAFT);
             entry.setSource(KnowledgeSource.MANUAL);
             entry.setContentMarkdown(UpgradeTemplate.blankTemplate());
+            showEditorPane();
             editorSubPanel.openWithTransition(true, "新建升级手册", () -> {
                 loadIntoEditor(entry);
                 statusLabel.setText("新建升级手册");
@@ -415,17 +588,18 @@ public class KnowledgeBaseView extends VBox {
 
     private void requestCloseEditor() {
         guardUnsavedThen(() -> {
-            suppressTableSelection = true;
+            suppressListSelection = true;
             try {
-                table.getSelectionModel().clearSelection();
-                table.refresh();
+                entryListView.getSelectionModel().clearSelection();
+                entryListView.refresh();
             } finally {
-                suppressTableSelection = false;
+                suppressListSelection = false;
             }
             editingEntry = null;
             isNewDraft = false;
+            forceDraftOnlyOnSave = false;
             clearDirty();
-            editorSubPanel.closeWithTransition(null);
+            editorSubPanel.closeWithTransition(this::hideEditorPane);
         }, null);
     }
 
@@ -441,20 +615,20 @@ public class KnowledgeBaseView extends VBox {
             boolean needRebuild = ctx.getKnowledgeService().isIndexRebuildRequired();
             Platform.runLater(() -> {
                 if (refreshSeq.get() != seq) return;
-                suppressTableSelection = true;
+                suppressListSelection = true;
                 try {
                     String activeId = (!isNewDraft && editingEntry != null) ? editingEntry.getId() : null;
                     entryItems.setAll(found);
                     if (activeId != null && editorSubPanel.isOpen()) {
                         for (KnowledgeEntry item : found) {
                             if (activeId.equals(item.getId())) {
-                                table.getSelectionModel().select(item);
+                                entryListView.getSelectionModel().select(item);
                                 break;
                             }
                         }
                     }
                 } finally {
-                    suppressTableSelection = false;
+                    suppressListSelection = false;
                 }
                 rebuildBanner.setVisible(needRebuild);
                 rebuildBanner.setManaged(needRebuild);
@@ -485,27 +659,29 @@ public class KnowledgeBaseView extends VBox {
             boolean needRebuild = ctx.getKnowledgeService().isIndexRebuildRequired();
             Platform.runLater(() -> {
                 if (refreshSeq.get() != seq) return;
-                suppressTableSelection = true;
+                suppressListSelection = true;
                 try {
                     entryItems.setAll(found);
                 } finally {
-                    suppressTableSelection = false;
+                    suppressListSelection = false;
                 }
                 rebuildBanner.setVisible(needRebuild);
                 rebuildBanner.setManaged(needRebuild);
                 targetOpt.ifPresent(entry -> guardUnsavedThen(() -> {
                     isNewDraft = false;
-                    suppressTableSelection = true;
+                    forceDraftOnlyOnSave = false;
+                    suppressListSelection = true;
                     try {
                         for (KnowledgeEntry item : entryItems) {
                             if (item.getId().equals(entryId)) {
-                                table.getSelectionModel().select(item);
+                                entryListView.getSelectionModel().select(item);
                                 break;
                             }
                         }
                     } finally {
-                        suppressTableSelection = false;
+                        suppressListSelection = false;
                     }
+                    showEditorPane();
                     editorSubPanel.openWithTransition(false, entry.getTitle(), () -> loadIntoEditor(entry));
                 }, null));
             });
@@ -513,24 +689,39 @@ public class KnowledgeBaseView extends VBox {
     }
 
     public void startPrefilledFromAi(String question, String aiAnswerMarkdown) {
+        startPrefilledFromAi(question, aiAnswerMarkdown, null, true);
+    }
+
+    public void startPrefilledFromAi(String question,
+                                     String aiAnswerMarkdown,
+                                     String validationMetadataNote,
+                                     boolean requireDraftOnly) {
         guardUnsavedThen(() -> {
-            suppressTableSelection = true;
+            suppressListSelection = true;
             try {
-                table.getSelectionModel().clearSelection();
+                entryListView.getSelectionModel().clearSelection();
             } finally {
-                suppressTableSelection = false;
+                suppressListSelection = false;
             }
             isNewDraft = true;
+            forceDraftOnlyOnSave = requireDraftOnly;
             KnowledgeEntry draft = new KnowledgeEntry();
             draft.setTitle(question.length() > 36 ? question.substring(0, 36) : question);
             draft.setAppName("");
             draft.setStatus(KnowledgeStatus.DRAFT);
             draft.setSource(KnowledgeSource.AI_REFINED);
+            if (validationMetadataNote != null && !validationMetadataNote.isBlank()) {
+                draft.setNotes(validationMetadataNote);
+            }
             draft.setContentMarkdown(UpgradeTemplate.prefillFromAiAnswer(question, aiAnswerMarkdown));
-            editorSubPanel.openWithTransition(true, "新建升级手册（AI 预填）", () -> {
+            showEditorPane();
+            editorSubPanel.openWithTransition(true, "新建升级手册（AI 预填草稿）", () -> {
                 loadIntoEditor(draft);
                 markDirty();
-                statusLabel.setText("已从 AI 回答预填草稿，请补充应用名与实际验证结果后再保存。");
+                String tip = requireDraftOnly
+                        ? "已从 AI 回答预填为草稿（引用未完全通过校验或含未验证来源，首次保存只能保存为“草稿”）。"
+                        : "已从 AI 回答预填草稿，请补充应用名与实际验证结果后再保存。";
+                statusLabel.setText(tip);
             });
         }, null);
     }
@@ -568,6 +759,13 @@ public class KnowledgeBaseView extends VBox {
         }
 
         KnowledgeStatus chosenStatus = statusCombo.getValue() == null ? KnowledgeStatus.DRAFT : statusCombo.getValue();
+        if (forceDraftOnlyOnSave && chosenStatus == KnowledgeStatus.VERIFIED) {
+            UiDialogs.showError(getWindow(), "只能保存为草稿",
+                    "该内容来自引用校验未通过或未经验证的 AI 回答，首次保存必须保持“草稿”状态。",
+                    "请先以“草稿”保存并在实际服务器验证步骤无误后，再重新打开手册手动升级为“已验证”。");
+            statusCombo.setValue(KnowledgeStatus.DRAFT);
+            return false;
+        }
         if (chosenStatus == KnowledgeStatus.VERIFIED && editingEntry.getStatus() != KnowledgeStatus.VERIFIED) {
             boolean confirmed = UiDialogs.showConfirm(getWindow(),
                     "确认标记为“已验证”",
@@ -599,6 +797,7 @@ public class KnowledgeBaseView extends VBox {
                 KnowledgeService.SaveResult res = ctx.getKnowledgeService().saveEntry(toSave);
                 Platform.runLater(() -> {
                     isNewDraft = false;
+                    forceDraftOnlyOnSave = false;
                     clearDirty();
                     editorSubPanel.updateHeader(false, res.entry().getTitle());
                     refreshEntries();
@@ -623,7 +822,7 @@ public class KnowledgeBaseView extends VBox {
     }
 
     private void archiveSelected() {
-        KnowledgeEntry sel = table.getSelectionModel().getSelectedItem();
+        KnowledgeEntry sel = entryListView.getSelectionModel().getSelectedItem();
         if (sel == null) return;
         ctx.getKnowledgeService().archiveEntry(sel.getId());
         refreshEntries();
@@ -631,7 +830,7 @@ public class KnowledgeBaseView extends VBox {
     }
 
     private void deleteSelected() {
-        KnowledgeEntry sel = table.getSelectionModel().getSelectedItem();
+        KnowledgeEntry sel = entryListView.getSelectionModel().getSelectedItem();
         if (sel == null) return;
         if (UiDialogs.showConfirm(getWindow(), "删除升级手册",
                 "确定要永久删除手册 [" + sel.getTitle() + "] 吗？",
@@ -640,8 +839,9 @@ public class KnowledgeBaseView extends VBox {
             if (editingEntry != null && editingEntry.getId().equals(sel.getId())) {
                 editingEntry = null;
                 isNewDraft = false;
+                forceDraftOnlyOnSave = false;
                 clearDirty();
-                editorSubPanel.closeWithTransition(null);
+                editorSubPanel.closeWithTransition(this::hideEditorPane);
             }
             refreshEntries();
             statusLabel.setText("已删除手册：" + sel.getTitle());
@@ -827,13 +1027,14 @@ public class KnowledgeBaseView extends VBox {
             try {
                 ParsedDocument parsed = ctx.getKnowledgeService().parseDocument(file);
                 Platform.runLater(() -> guardUnsavedThen(() -> {
-                    suppressTableSelection = true;
+                    suppressListSelection = true;
                     try {
-                        table.getSelectionModel().clearSelection();
+                        entryListView.getSelectionModel().clearSelection();
                     } finally {
-                        suppressTableSelection = false;
+                        suppressListSelection = false;
                     }
                     isNewDraft = true;
+                    forceDraftOnlyOnSave = false;
                     KnowledgeEntry draft = new KnowledgeEntry();
                     draft.setTitle(parsed.suggestedTitle().isBlank() ? file.getFileName().toString() : parsed.suggestedTitle());
                     draft.setAppName(!parsed.suggestedAppName().isBlank() ? parsed.suggestedAppName() : opts.defaultAppName());
@@ -848,6 +1049,7 @@ public class KnowledgeBaseView extends VBox {
                     draft.setNotes("由本地文件解析导入：" + parsed.originalFileName() + "（" + parsed.detectedFormat() + "）");
                     draft.setContentMarkdown(parsed.contentMarkdown());
 
+                    showEditorPane();
                     editorSubPanel.openWithTransition(true, "新建升级手册（导入预览）", () -> {
                         loadIntoEditor(draft);
                         markDirty();

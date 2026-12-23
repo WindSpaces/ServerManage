@@ -11,6 +11,8 @@ public class SftpException extends RuntimeException {
         PERMISSION_DENIED,
         LOCAL_FILE_ERROR,
         TRANSFER_INTERRUPTED,
+        VERIFICATION_FAILED,
+        CONFLICT,
         NOT_CONNECTED,
         UNKNOWN
     }

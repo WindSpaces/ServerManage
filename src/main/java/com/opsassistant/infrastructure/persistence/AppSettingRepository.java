@@ -12,6 +12,14 @@ public class AppSettingRepository {
     public static final String KEY_RAG_TOP_K = "rag_top_k";
     public static final String KEY_UI_THEME = "ui_theme";
     public static final String KEY_WALLPAPER_CONFIG = "wallpaper_config";
+    public static final String KEY_UI_APPEARANCE_MODE = "ui_appearance_mode";
+    public static final String KEY_KB_SPLIT_DIVIDER = "kb_split_divider";
+    public static final String KEY_AUTO_RECONNECT_ENABLED = "auto_reconnect_enabled";
+    public static final String KEY_BACKUP_RETENTION_DAYS = "backup_retention_days";
+    public static final String KEY_UPLOAD_VERIFY_SHA256 = "upload_verify_sha256";
+    public static final String KEY_UPLOAD_ALLOW_READONLY_HASH_CMD = "upload_allow_readonly_hash_cmd";
+    public static final String KEY_UPLOAD_HISTORY_RETENTION_DAYS = "upload_history_retention_days";
+    public static final String KEY_DIR_UPLOAD_EXCLUDES = "dir_upload_excludes";
 
     private final DatabaseManager dbManager;
 

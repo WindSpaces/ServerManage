@@ -6,6 +6,9 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -20,7 +23,8 @@ public class SchemaMigrator {
     private record Migration(int version, String description, String resourcePath) {}
 
     private static final List<Migration> MIGRATIONS = List.of(
-            new Migration(1, "Initial schema", "/db/migration/V1__init.sql")
+            new Migration(1, "Initial schema", "/db/migration/V1__init.sql"),
+            new Migration(2, "Upload job history and recovery", "/db/migration/V2__upload_history.sql")
     );
 
     private final DatabaseManager dbManager;
@@ -33,13 +37,31 @@ public class SchemaMigrator {
         try (Connection conn = dbManager.openConnection()) {
             ensureVersionTable(conn);
             int currentVersion = getCurrentVersion(conn);
-            for (Migration m : MIGRATIONS) {
-                if (m.version() > currentVersion) {
-                    applyMigration(conn, m);
-                }
+            List<Migration> pending = MIGRATIONS.stream()
+                    .filter(m -> m.version() > currentVersion)
+                    .toList();
+            if (!pending.isEmpty() && currentVersion > 0) {
+                backupDatabaseBeforeMigration(pending.get(pending.size() - 1).version());
+            }
+            for (Migration m : pending) {
+                applyMigration(conn, m);
             }
         } catch (SQLException | IOException e) {
             throw new IllegalStateException("数据库迁移失败: " + e.getMessage(), e);
+        }
+    }
+
+    private void backupDatabaseBeforeMigration(int targetVersion) {
+        Path dbFile = dbManager.getDbFile();
+        if (dbFile == null || !Files.isRegularFile(dbFile)) {
+            return;
+        }
+        try {
+            Path backup = dbFile.resolveSibling(dbFile.getFileName() + ".pre-v" + targetVersion + ".bak");
+            Files.copy(dbFile, backup, StandardCopyOption.REPLACE_EXISTING);
+            log.info("Created pre-migration database backup: {}", backup.getFileName());
+        } catch (IOException e) {
+            log.warn("Could not create pre-migration DB backup before V{}: {}", targetVersion, e.getMessage());
         }
     }
 

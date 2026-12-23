@@ -6,7 +6,7 @@
 
     <groupId>com.opsassistant</groupId>
     <artifactId>ops-knowledge-sftp</artifactId>
-    <version>1.1.0</version>
+    <version>1.4.0</version>
     <packaging>jar</packaging>
 
     <name>OpsKnowledgeSftp</name>
@@ -124,6 +124,29 @@
 
     <build>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>enforce-java-21</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[21,)</version>
+                                    <message>ServerManage requires JDK 21 or newer (e.g. Eclipse Temurin JDK 21), but current Java is ${java.version}. Please switch JAVA_HOME to JDK 21 and retry.</message>
+                                </requireJavaVersion>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>

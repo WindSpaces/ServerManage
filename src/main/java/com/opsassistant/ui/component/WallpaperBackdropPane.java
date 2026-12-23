@@ -50,6 +50,7 @@ public class WallpaperBackdropPane extends StackPane {
     private Path currentMediaFile;
     private WallpaperItem.MediaKind currentMediaKind;
     private WallpaperConfig latestConfig = new WallpaperConfig();
+    private boolean focusModeSuspended = false;
     private Stage boundStage;
     private Consumer<String> statusCallback;
     private Consumer<Boolean> activeStateCallback;
@@ -112,13 +113,33 @@ public class WallpaperBackdropPane extends StackPane {
     }
 
     /**
+     * Suspends and disposes live wallpaper media in Focus Mode without erasing saved wallpaper preferences.
+     */
+    public void setFocusModeSuspended(boolean suspended) {
+        this.focusModeSuspended = suspended;
+        if (suspended) {
+            loadGeneration.incrementAndGet();
+            clearMedia();
+            setVisible(false);
+            setManaged(false);
+            notifyActiveState(false);
+        } else {
+            applyConfig(this.latestConfig);
+        }
+    }
+
+    public boolean isMediaActive() {
+        return activePlayer != null || imageView.getImage() != null;
+    }
+
+    /**
      * Applies updated config. Fast-paths dimming/blur/audio/ecoPause tweaks without reloading video.
      */
     public void applyConfig(WallpaperConfig config) {
         WallpaperConfig cfg = config == null ? new WallpaperConfig() : config.copy();
         this.latestConfig = cfg;
 
-        if (!cfg.hasActiveSource()) {
+        if (focusModeSuspended || !cfg.hasActiveSource()) {
             loadGeneration.incrementAndGet();
             clearMedia();
             setVisible(false);

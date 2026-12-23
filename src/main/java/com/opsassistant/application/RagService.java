@@ -4,6 +4,8 @@ import com.opsassistant.domain.ai.AiCapability;
 import com.opsassistant.domain.ai.AiProviderProfile;
 import com.opsassistant.domain.ai.AiTestErrorType;
 import com.opsassistant.domain.ai.Citation;
+import com.opsassistant.domain.ai.CitationValidationResult;
+import com.opsassistant.domain.ai.CitationValidationStatus;
 import com.opsassistant.domain.ai.RagAnswer;
 import com.opsassistant.domain.ai.RagQueryRequest;
 import com.opsassistant.domain.ai.RagSearchMode;
@@ -14,17 +16,22 @@ import com.opsassistant.infrastructure.ai.AiClient;
 import com.opsassistant.infrastructure.ai.AiException;
 import com.opsassistant.infrastructure.persistence.KnowledgeRepository;
 import com.opsassistant.infrastructure.rag.ChineseKeywordScorer;
+import com.opsassistant.infrastructure.rag.CitationValidator;
 import com.opsassistant.infrastructure.rag.CosineSimilarity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public class RagService {
     private static final Logger log = LoggerFactory.getLogger(RagService.class);
@@ -35,8 +42,18 @@ public class RagService {
             String promptText,
             RagSearchMode searchMode,
             List<Citation> citations,
-            String noticeBanner
-    ) {}
+            String noticeBanner,
+            Set<KnowledgeStatus> usedStatuses,
+            List<Citation> hiddenDraftCandidates,
+            List<Citation> hiddenOutdatedCandidates
+    ) {
+        public ExternalPromptPackage {
+            citations = citations == null ? List.of() : List.copyOf(citations);
+            usedStatuses = usedStatuses == null ? Set.of() : Set.copyOf(usedStatuses);
+            hiddenDraftCandidates = hiddenDraftCandidates == null ? List.of() : List.copyOf(hiddenDraftCandidates);
+            hiddenOutdatedCandidates = hiddenOutdatedCandidates == null ? List.of() : List.copyOf(hiddenOutdatedCandidates);
+        }
+    }
 
     private final KnowledgeRepository knowledgeRepository;
     private final AiProviderService aiProviderService;
@@ -66,27 +83,13 @@ public class RagService {
         String embProviderName = embProviderOpt.map(AiProviderProfile::getName).orElse("未配置（关键词模式）");
         String embModelName = embProviderOpt.map(AiProviderProfile::getEmbeddingModel).orElse("-");
 
-        // 1. Retrieve candidate knowledge chunks
+        // 1. Retrieve candidate knowledge chunks under strict status policy (default: VERIFIED only)
         RetrievalResult retrieval = retrieve(request, embProviderOpt.orElse(null));
 
-        // 2. No relevant verified knowledge found
+        // 2. No relevant allowed knowledge found
         if (retrieval.citations().isEmpty()) {
             if (!request.allowGeneralAdviceFallback()) {
-                return new RagAnswer(
-                        request.question(),
-                        "未在本机知识库中检索到与该问题相关的已验证升级记录。\n\n"
-                                + "为避免生成无依据的服务器操作，应用不会伪造引用来源。"
-                                + "如需参考模型的通用建议，请点击下方按钮确认切换为**模型通用建议**。",
-                        RagSearchMode.NO_KNOWLEDGE,
-                        false,
-                        false,
-                        "未检索到已验证知识",
-                        List.of(),
-                        chatProvider.getName(),
-                        chatProvider.getChatModel(),
-                        embProviderName,
-                        embModelName
-                );
+                return buildNoKnowledgeAnswer(request, retrieval, chatProvider, embProviderName, embModelName);
             }
 
             // User explicitly opted into general advice
@@ -107,7 +110,12 @@ public class RagService {
                     chatProvider.getName(),
                     chatProvider.getChatModel(),
                     embProviderName,
-                    embModelName
+                    embModelName,
+                    Set.of(),
+                    CitationValidationResult.unchecked(),
+                    List.of(),
+                    retrieval.hiddenDraftCandidates(),
+                    retrieval.hiddenOutdatedCandidates()
             );
         }
 
@@ -119,24 +127,148 @@ public class RagService {
         );
         String answer = aiClient.chatCompletion(chatProvider, chatApiKey, messages, 0.2);
 
+        // 4. Deterministic citation validation (zero extra AI calls)
+        CitationValidationResult validation = CitationValidator.validate(answer, retrieval.citations().size(), true);
+
+        // Determine actual statuses used by citations
+        Set<KnowledgeStatus> retrievedStatuses = EnumSet.noneOf(KnowledgeStatus.class);
+        for (Citation c : retrieval.citations()) {
+            if (c.entryStatus() != null) {
+                retrievedStatuses.add(c.entryStatus());
+            }
+        }
+
+        Set<KnowledgeStatus> referencedStatuses = EnumSet.noneOf(KnowledgeStatus.class);
+        for (Integer refNum : validation.validReferenceNumbers()) {
+            int idx = refNum - 1;
+            if (idx >= 0 && idx < retrieval.citations().size()) {
+                KnowledgeStatus st = retrieval.citations().get(idx).entryStatus();
+                if (st != null) {
+                    referencedStatuses.add(st);
+                }
+            }
+        }
+
+        // Effective statuses: prefer actually cited statuses when valid references exist,
+        // while still exposing OUTDATED warning if outdated context was provided or cited.
+        Set<KnowledgeStatus> effectiveStatuses = EnumSet.noneOf(KnowledgeStatus.class);
+        if (!referencedStatuses.isEmpty()) {
+            effectiveStatuses.addAll(referencedStatuses);
+        } else {
+            effectiveStatuses.addAll(retrievedStatuses);
+        }
+        if (retrievedStatuses.contains(KnowledgeStatus.OUTDATED)) {
+            effectiveStatuses.add(KnowledgeStatus.OUTDATED);
+        }
+
+        // Strict verifiedKnowledgeUsed contract:
+        // ONLY true when citation validation PASSED AND every primary cited reference is VERIFIED
+        boolean verifiedKnowledgeUsed = validation.status() == CitationValidationStatus.VALID
+                && !referencedStatuses.isEmpty()
+                && referencedStatuses.stream().allMatch(s -> s == KnowledgeStatus.VERIFIED);
+
+        String notice = composeGroundedNotice(retrieval.notice(), effectiveStatuses, validation, verifiedKnowledgeUsed);
+
         return new RagAnswer(
                 request.question(),
                 answer,
                 retrieval.mode(),
-                true,
+                verifiedKnowledgeUsed,
                 false,
-                retrieval.notice(),
+                notice,
                 retrieval.citations(),
                 chatProvider.getName(),
                 chatProvider.getChatModel(),
                 embProviderName,
-                embModelName
+                embModelName,
+                effectiveStatuses,
+                validation,
+                validation.warnings(),
+                retrieval.hiddenDraftCandidates(),
+                retrieval.hiddenOutdatedCandidates()
         );
     }
 
+    private RagAnswer buildNoKnowledgeAnswer(RagQueryRequest request,
+                                             RetrievalResult retrieval,
+                                             AiProviderProfile chatProvider,
+                                             String embProviderName,
+                                             String embModelName) {
+        int draftEntryCount = countDistinctEntries(retrieval.hiddenDraftCandidates());
+        int outdatedEntryCount = countDistinctEntries(retrieval.hiddenOutdatedCandidates());
+
+        StringBuilder body = new StringBuilder();
+        String notice;
+        if (draftEntryCount > 0 && outdatedEntryCount > 0) {
+            notice = "未检索到已验证知识：发现 " + draftEntryCount + " 篇相关草稿和 " + outdatedEntryCount + " 篇已过时记录。";
+            body.append("未在本机知识库中检索到与该问题相关的**已验证**升级手册。\n\n")
+                    .append("但检测到 **").append(draftEntryCount).append(" 篇相关草稿** 与 **")
+                    .append(outdatedEntryCount).append(" 篇已过时记录**（默认不作为已验证依据参与回答）。\n\n")
+                    .append("您可以点击上方按钮**查看草稿**、显式选择**以草稿为参考继续**，或切换为**模型通用建议**。");
+        } else if (draftEntryCount > 0) {
+            notice = "未检索到已验证知识：发现 " + draftEntryCount + " 篇相关草稿（需核对或显式包含）。";
+            body.append("未在本机知识库中检索到与该问题相关的**已验证**升级手册。\n\n")
+                    .append("发现 **").append(draftEntryCount).append(" 篇相关草稿**（未经人工验证，默认不参与回答）。\n\n")
+                    .append("您可以点击上方按钮**查看草稿**并人工确认，或点击**以草稿为参考继续**（回答将明确标明非已验证依据）。");
+        } else if (outdatedEntryCount > 0) {
+            notice = "未检索到已验证知识：仅发现 " + outdatedEntryCount + " 篇已过时记录，请重新验证。";
+            body.append("未在本机知识库中检索到与该问题相关的**已验证**升级手册。\n\n")
+                    .append("仅命中 **").append(outdatedEntryCount).append(" 篇已过时记录**。为避免引用陈旧运维步骤，默认已将其排除。\n\n")
+                    .append("请先打开对应记录重新核对并更新状态，或在上方勾选**包含已过时**后谨慎参考。");
+        } else {
+            notice = "未检索到已验证知识";
+            body.append("未在本机知识库中检索到与该问题相关的已验证升级记录。\n\n")
+                    .append("为避免生成无依据的服务器操作，应用不会伪造引用来源。")
+                    .append("如需参考模型的通用建议，请点击上方按钮确认切换为**模型通用建议**。");
+        }
+
+        return new RagAnswer(
+                request.question(),
+                body.toString(),
+                RagSearchMode.NO_KNOWLEDGE,
+                false,
+                false,
+                notice,
+                List.of(),
+                chatProvider.getName(),
+                chatProvider.getChatModel(),
+                embProviderName,
+                embModelName,
+                Set.of(),
+                CitationValidationResult.unchecked(),
+                List.of(),
+                retrieval.hiddenDraftCandidates(),
+                retrieval.hiddenOutdatedCandidates()
+        );
+    }
+
+    private String composeGroundedNotice(String retrievalNotice,
+                                         Set<KnowledgeStatus> effectiveStatuses,
+                                         CitationValidationResult validation,
+                                         boolean verifiedKnowledgeUsed) {
+        List<String> parts = new ArrayList<>();
+        if (effectiveStatuses.contains(KnowledgeStatus.OUTDATED)) {
+            parts.add("⚠ 包含已过时知识，请务必重新核实");
+        }
+        if (effectiveStatuses.contains(KnowledgeStatus.DRAFT)) {
+            parts.add("包含未验证草稿（不代表本机已验证依据）");
+        }
+        if (validation.status() == CitationValidationStatus.INVALID_REFERENCE) {
+            parts.add("引用校验未通过（存在非法引用编号，只能保存为草稿）");
+        } else if (validation.status() == CitationValidationStatus.NO_CITATIONS) {
+            parts.add("未按知识库格式提供引用（只能保存为草稿）");
+        } else if (verifiedKnowledgeUsed) {
+            parts.add("本机已验证知识已使用（引用校验通过）");
+        }
+        if (retrievalNotice != null && !retrievalNotice.isBlank()) {
+            parts.add(retrievalNotice);
+        }
+        return String.join("；", parts);
+    }
+
     /**
-     * Retrieves local knowledge chunks and builds a ready-to-paste prompt for external web chat
-     * (such as Gemini web in Chrome --app mode) without requiring any configured API key.
+     * Retrieves local knowledge chunks under the same strict status filter and builds a ready-to-paste
+     * prompt for external web chat (such as Gemini web in Chrome --app mode).
      */
     public ExternalPromptPackage buildExternalPromptPackage(RagQueryRequest request) {
         if (request == null || request.question() == null || request.question().isBlank()) {
@@ -146,6 +278,8 @@ public class RagService {
         RetrievalResult retrieval = retrieve(request, embProvider);
 
         if (retrieval.citations().isEmpty()) {
+            int drafts = countDistinctEntries(retrieval.hiddenDraftCandidates());
+            String extra = drafts > 0 ? "（注：本机另有 " + drafts + " 篇未验证草稿，默认未包含）" : "";
             String prompt = """
                     【本机升级知识库检索结果：未命中已验证记录】
                     请针对以下 Linux 服务器运维/升级问题给出通用建议（明确标出需先在测试环境验证），按“简短结论 / 前置检查 / 操作步骤 / 命令代码块 / 验证方式 / 回滚方式”结构输出：
@@ -157,12 +291,25 @@ public class RagService {
                     prompt,
                     RagSearchMode.NO_KNOWLEDGE,
                     List.of(),
-                    "本机知识库未命中相关记录，已复制带结构化要求的提问模板到剪贴板。"
+                    "本机知识库未命中已验证记录" + extra + "，已复制带结构化要求的提问模板到剪贴板。",
+                    Set.of(),
+                    retrieval.hiddenDraftCandidates(),
+                    retrieval.hiddenOutdatedCandidates()
             );
+        }
+
+        Set<KnowledgeStatus> usedStatuses = EnumSet.noneOf(KnowledgeStatus.class);
+        for (Citation c : retrieval.citations()) {
+            if (c.entryStatus() != null) {
+                usedStatuses.add(c.entryStatus());
+            }
         }
 
         StringBuilder sb = new StringBuilder();
         sb.append("请严格基于以下我本机知识库中检索到的升级记录回答问题，并在结论后用 [REF-编号] 注明来源；如补充资料外建议请明确标注“通用建议”。\n");
+        if (usedStatuses.contains(KnowledgeStatus.DRAFT) || usedStatuses.contains(KnowledgeStatus.OUTDATED)) {
+            sb.append("注意：参考资料中包含“草稿”或“已过时”记录，请在结论中明确提醒需先人工复核验证。\n");
+        }
         sb.append("请按“简短结论 / 前置检查 / 操作步骤 / 命令代码块 / 验证方式 / 风险与回滚”结构输出中文 Markdown：\n\n");
         sb.append(buildGroundedUserPrompt(request.question().trim(), retrieval.citations()));
 
@@ -173,60 +320,73 @@ public class RagService {
                 sb.toString(),
                 retrieval.mode(),
                 retrieval.citations(),
-                notice
+                notice,
+                usedStatuses,
+                retrieval.hiddenDraftCandidates(),
+                retrieval.hiddenOutdatedCandidates()
         );
     }
 
-    private record RetrievalResult(List<Citation> citations, RagSearchMode mode, String notice) {}
+    private record RetrievalResult(
+            List<Citation> citations,
+            RagSearchMode mode,
+            String notice,
+            List<Citation> hiddenDraftCandidates,
+            List<Citation> hiddenOutdatedCandidates
+    ) {}
 
     private RetrievalResult retrieve(RagQueryRequest request, AiProviderProfile embProvider) {
         List<KnowledgeEntry> allEntries = knowledgeRepository.findAllEntries();
+        Set<KnowledgeStatus> allowedStatuses = EnumSet.of(KnowledgeStatus.VERIFIED);
+        if (request.includeDrafts()) {
+            allowedStatuses.add(KnowledgeStatus.DRAFT);
+        }
+        if (request.includeOutdated()) {
+            allowedStatuses.add(KnowledgeStatus.OUTDATED);
+        }
+
         Map<String, KnowledgeEntry> candidateEntries = new HashMap<>();
+        Map<String, KnowledgeEntry> hiddenDraftEntries = new HashMap<>();
+        Map<String, KnowledgeEntry> hiddenOutdatedEntries = new HashMap<>();
+
         for (KnowledgeEntry entry : allEntries) {
             if (entry.getStatus() == KnowledgeStatus.ARCHIVED) {
-                continue;
+                continue; // ARCHIVED is NEVER eligible under any mode
             }
             if (!matchesFilter(entry, request)) {
                 continue;
             }
-            candidateEntries.put(entry.getId(), entry);
+            if (allowedStatuses.contains(entry.getStatus())) {
+                candidateEntries.put(entry.getId(), entry);
+            } else if (entry.getStatus() == KnowledgeStatus.DRAFT) {
+                hiddenDraftEntries.put(entry.getId(), entry);
+            } else if (entry.getStatus() == KnowledgeStatus.OUTDATED) {
+                hiddenOutdatedEntries.put(entry.getId(), entry);
+            }
         }
 
-        if (candidateEntries.isEmpty()) {
-            return new RetrievalResult(List.of(), RagSearchMode.NO_KNOWLEDGE, "未检索到已验证知识");
-        }
-
-        List<KnowledgeChunk> candidateChunks = knowledgeRepository.findAllChunks().stream()
+        List<KnowledgeChunk> allChunks = knowledgeRepository.findAllChunks();
+        List<KnowledgeChunk> candidateChunks = allChunks.stream()
                 .filter(c -> candidateEntries.containsKey(c.getEntryId()))
                 .toList();
 
         if (candidateChunks.isEmpty()) {
-            return new RetrievalResult(List.of(), RagSearchMode.NO_KNOWLEDGE, "未检索到已验证知识");
+            List<Citation> draftHits = probeHiddenCandidates(request.question(), hiddenDraftEntries, allChunks);
+            List<Citation> outdatedHits = probeHiddenCandidates(request.question(), hiddenOutdatedEntries, allChunks);
+            return new RetrievalResult(List.of(), RagSearchMode.NO_KNOWLEDGE, "未检索到已验证知识", draftHits, outdatedHits);
         }
 
-        // Prepare searchable text (title + appName + version + section + content) for keyword scoring
-        Map<String, String> docTexts = new HashMap<>();
-        for (KnowledgeChunk chunk : candidateChunks) {
-            KnowledgeEntry entry = candidateEntries.get(chunk.getEntryId());
-            String combined = String.join("\n",
-                    nullSafe(entry.getTitle()),
-                    nullSafe(entry.getAppName()),
-                    String.join(" ", entry.getServerTags()),
-                    nullSafe(entry.getApplicableVersion()),
-                    nullSafe(chunk.getSectionTitle()),
-                    nullSafe(chunk.getContent()));
-            docTexts.put(chunk.getId(), combined);
-        }
+        // Prepare searchable text for keyword scoring
+        Map<String, String> docTexts = buildDocTexts(candidateChunks, candidateEntries);
         Map<String, Double> keywordScores = keywordScorer.scoreAll(request.question(), docTexts);
 
         // Attempt vector similarity ONLY with chunks matching the active embedding provider & model
         float[] queryVector = null;
         RagSearchMode mode = RagSearchMode.KEYWORD_ONLY;
         String notice = "";
-        boolean hasMatchingVectors = false;
 
         if (embProvider != null && embProvider.isEmbeddingEnabled()) {
-            hasMatchingVectors = candidateChunks.stream().anyMatch(c -> isCompatibleVector(c, embProvider));
+            boolean hasMatchingVectors = candidateChunks.stream().anyMatch(c -> isCompatibleVector(c, embProvider));
             if (hasMatchingVectors) {
                 try {
                     String embKey = aiProviderService.resolveApiKey(embProvider.getId(), null);
@@ -249,16 +409,74 @@ public class RagService {
             notice = "本次使用关键词检索（未启用向量服务）";
         }
 
-        List<Citation> scored = new ArrayList<>();
-        String lowerQuestion = request.question().toLowerCase(Locale.ROOT);
+        List<Citation> top = scoreAndSelectTopK(
+                request.question(), candidateChunks, candidateEntries, keywordScores, queryVector, embProvider);
 
-        for (KnowledgeChunk chunk : candidateChunks) {
-            KnowledgeEntry entry = candidateEntries.get(chunk.getEntryId());
+        if (top.isEmpty()) {
+            List<Citation> draftHits = probeHiddenCandidates(request.question(), hiddenDraftEntries, allChunks);
+            List<Citation> outdatedHits = probeHiddenCandidates(request.question(), hiddenOutdatedEntries, allChunks);
+            return new RetrievalResult(List.of(), RagSearchMode.NO_KNOWLEDGE, "未检索到已验证知识", draftHits, outdatedHits);
+        }
+        return new RetrievalResult(top, mode, notice, List.of(), List.of());
+    }
+
+    private List<Citation> probeHiddenCandidates(String question,
+                                                 Map<String, KnowledgeEntry> hiddenEntries,
+                                                 List<KnowledgeChunk> allChunks) {
+        if (hiddenEntries.isEmpty()) {
+            return List.of();
+        }
+        List<KnowledgeChunk> chunks = allChunks.stream()
+                .filter(c -> hiddenEntries.containsKey(c.getEntryId()))
+                .toList();
+        if (chunks.isEmpty()) {
+            return List.of();
+        }
+        Map<String, String> docTexts = buildDocTexts(chunks, hiddenEntries);
+        Map<String, Double> keywordScores = keywordScorer.scoreAll(question, docTexts);
+        List<Citation> top = scoreAndSelectTopK(question, chunks, hiddenEntries, keywordScores, null, null);
+        // Deduplicate by entryId keeping highest scoring chunk per entry
+        Map<String, Citation> byEntry = new LinkedHashMap<>();
+        for (Citation c : top) {
+            byEntry.putIfAbsent(c.entryId(), c);
+        }
+        return new ArrayList<>(byEntry.values());
+    }
+
+    private Map<String, String> buildDocTexts(List<KnowledgeChunk> chunks, Map<String, KnowledgeEntry> entries) {
+        Map<String, String> docTexts = new HashMap<>();
+        for (KnowledgeChunk chunk : chunks) {
+            KnowledgeEntry entry = entries.get(chunk.getEntryId());
+            if (entry == null) continue;
+            String combined = String.join("\n",
+                    nullSafe(entry.getTitle()),
+                    nullSafe(entry.getAppName()),
+                    String.join(" ", entry.getServerTags()),
+                    nullSafe(entry.getApplicableVersion()),
+                    nullSafe(chunk.getSectionTitle()),
+                    nullSafe(chunk.getContent()));
+            docTexts.put(chunk.getId(), combined);
+        }
+        return docTexts;
+    }
+
+    private List<Citation> scoreAndSelectTopK(String question,
+                                              List<KnowledgeChunk> chunks,
+                                              Map<String, KnowledgeEntry> entries,
+                                              Map<String, Double> keywordScores,
+                                              float[] queryVector,
+                                              AiProviderProfile embProvider) {
+        List<Citation> scored = new ArrayList<>();
+        String lowerQuestion = question.toLowerCase(Locale.ROOT);
+
+        for (KnowledgeChunk chunk : chunks) {
+            KnowledgeEntry entry = entries.get(chunk.getEntryId());
+            if (entry == null) continue;
             double kwScore = keywordScores.getOrDefault(chunk.getId(), 0.0);
             double vecScore = 0.0;
             boolean usedVec = false;
 
-            if (queryVector != null && isCompatibleVector(chunk, embProvider)
+            if (queryVector != null && embProvider != null && isCompatibleVector(chunk, embProvider)
                     && chunk.getEmbedding().length == queryVector.length) {
                 vecScore = Math.max(0.0, CosineSimilarity.compute(queryVector, chunk.getEmbedding()));
                 usedVec = true;
@@ -266,7 +484,6 @@ public class RagService {
 
             double baseScore = usedVec ? (0.65 * vecScore + 0.35 * kwScore) : kwScore;
 
-            // Metadata relevance & verification status boost
             double boost = 1.0;
             if (entry.getAppName() != null && !entry.getAppName().isBlank()
                     && lowerQuestion.contains(entry.getAppName().toLowerCase(Locale.ROOT))) {
@@ -299,12 +516,16 @@ public class RagService {
 
         int topK = aiProviderService.getRagTopK();
         scored.sort(Comparator.comparingDouble(Citation::score).reversed());
-        List<Citation> top = scored.size() <= topK ? scored : scored.subList(0, topK);
+        return scored.size() <= topK ? scored : new ArrayList<>(scored.subList(0, topK));
+    }
 
-        if (top.isEmpty()) {
-            return new RetrievalResult(List.of(), RagSearchMode.NO_KNOWLEDGE, "未检索到已验证知识");
+    private int countDistinctEntries(List<Citation> citations) {
+        if (citations == null || citations.isEmpty()) return 0;
+        Set<String> ids = new LinkedHashSet<>();
+        for (Citation c : citations) {
+            ids.add(c.entryId());
         }
-        return new RetrievalResult(top, mode, notice);
+        return ids.size();
     }
 
     private boolean isCompatibleVector(KnowledgeChunk chunk, AiProviderProfile embProvider) {

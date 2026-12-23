@@ -441,8 +441,143 @@ public class SettingsView extends VBox {
 
         HBox row = new HBox(10, pathLbl, exportBtn, wipeBtn);
         row.setAlignment(Pos.CENTER_LEFT);
-        card.getChildren().addAll(title, row);
+
+        // Remote overwrite backup retention policy (1-30 days, default 7)
+        Label backupLbl = new Label("远程覆盖备份保留天数：");
+        backupLbl.setMinWidth(Region.USE_PREF_SIZE);
+        Spinner<Integer> retentionSpinner = new Spinner<>(
+                com.opsassistant.infrastructure.sftp.RemoteTempBackupNaming.MIN_BACKUP_RETENTION_DAYS,
+                com.opsassistant.infrastructure.sftp.RemoteTempBackupNaming.MAX_BACKUP_RETENTION_DAYS,
+                Math.max(1, ctx.getFileUploadService().getBackupRetentionDays()));
+        retentionSpinner.setEditable(true);
+        retentionSpinner.setPrefWidth(76);
+        retentionSpinner.setTooltip(new Tooltip("覆盖上传远程文件时，旧文件备份（.servermanage-backup-*.bak）的默认保留天数（1–30 天）"));
+        retentionSpinner.valueProperty().addListener((obs, o, n) -> {
+            if (n != null) {
+                ctx.getFileUploadService().setBackupRetentionDays(n);
+            }
+        });
+
+        Label backupHint = new Label("天（覆盖上传自动保留同目录备份，仅清理超出天数且由本应用创建的备份）");
+        backupHint.getStyleClass().add("muted-text");
+        backupHint.setMinWidth(0);
+        HBox.setHgrow(backupHint, Priority.ALWAYS);
+
+        Button cleanupBackupsBtn = new Button("立即清理当前目录过期备份");
+        cleanupBackupsBtn.getStyleClass().add("secondary-button");
+        cleanupBackupsBtn.setMinWidth(Region.USE_PREF_SIZE);
+        cleanupBackupsBtn.setOnAction(e -> cleanupExpiredRemoteBackupsNow());
+
+        HBox backupRow = new HBox(8, backupLbl, retentionSpinner, backupHint, cleanupBackupsBtn);
+        backupRow.setAlignment(Pos.CENTER_LEFT);
+
+        CheckBox autoReconnectCheck = new CheckBox("断线时尝试短间隔自动重连（仅在已保存凭据且非认证/指纹异常时最多重试 2 次）");
+        autoReconnectCheck.setSelected(ctx.getServerConnectionService().isAutoReconnectEnabled());
+        autoReconnectCheck.setWrapText(true);
+        autoReconnectCheck.selectedProperty().addListener((obs, o, n) ->
+                ctx.getServerConnectionService().setAutoReconnectEnabled(Boolean.TRUE.equals(n)));
+
+        // P2-2: SHA-256 verification switches
+        CheckBox verifySha256Check = new CheckBox("上传后启用 SHA-256 完整性校验（默认仅做大小校验）");
+        verifySha256Check.setSelected(ctx.getFileUploadService().isVerifySha256Enabled());
+        verifySha256Check.setTooltip(new Tooltip(
+                "开启后优先使用 SFTP check-file 扩展进行 SHA-256 校验；校验不一致时拒绝发布并保留原远程文件。"));
+
+        CheckBox allowReadOnlyHashCmdCheck = new CheckBox("无 SFTP 校验扩展时，允许执行固定只读命令（sha256sum / shasum）");
+        allowReadOnlyHashCmdCheck.setSelected(ctx.getFileUploadService().isAllowReadOnlyHashCommand());
+        allowReadOnlyHashCmdCheck.setDisable(!verifySha256Check.isSelected());
+        allowReadOnlyHashCmdCheck.setTooltip(new Tooltip(
+                "由应用代码固定构造并对路径做单引号安全转义，绝不由 AI 生成；若未开启且服务端无 SFTP 扩展，则明确提示“仅完成大小校验”。"));
+
+        verifySha256Check.selectedProperty().addListener((obs, o, n) -> {
+            boolean enabled = Boolean.TRUE.equals(n);
+            ctx.getFileUploadService().setVerifySha256Enabled(enabled);
+            allowReadOnlyHashCmdCheck.setDisable(!enabled);
+        });
+        allowReadOnlyHashCmdCheck.selectedProperty().addListener((obs, o, n) ->
+                ctx.getFileUploadService().setAllowReadOnlyHashCommand(Boolean.TRUE.equals(n)));
+
+        HBox integrityRow = new HBox(14, verifySha256Check, allowReadOnlyHashCmdCheck);
+        integrityRow.setAlignment(Pos.CENTER_LEFT);
+
+        // P2-3 & P2-1: Upload history retention + default directory exclusions
+        Label historyRetLbl = new Label("上传历史保留：");
+        historyRetLbl.setMinWidth(Region.USE_PREF_SIZE);
+        Spinner<Integer> historyRetentionSpinner = new Spinner<>(1, 365,
+                ctx.getFileUploadService().getUploadHistoryRetentionDays());
+        historyRetentionSpinner.setEditable(true);
+        historyRetentionSpinner.setPrefWidth(72);
+        historyRetentionSpinner.valueProperty().addListener((obs, o, n) -> {
+            if (n != null) {
+                ctx.getFileUploadService().setUploadHistoryRetentionDays(n);
+            }
+        });
+        Label historyDaysLbl = new Label("天");
+        historyDaysLbl.setMinWidth(Region.USE_PREF_SIZE);
+
+        Button purgeHistoryBtn = new Button("清理过期历史");
+        purgeHistoryBtn.getStyleClass().add("secondary-button");
+        purgeHistoryBtn.setMinWidth(Region.USE_PREF_SIZE);
+        purgeHistoryBtn.setOnAction(e -> {
+            int deleted = ctx.getFileUploadService().purgeExpiredHistory();
+            UiDialogs.showInfo(getWindow(), "上传历史清理",
+                    deleted > 0 ? "已清理 " + deleted + " 条过期上传历史" : "没有超出保留天数的历史记录",
+                    "当前保留策略：" + ctx.getFileUploadService().getUploadHistoryRetentionDays() + " 天");
+        });
+
+        Label dirExclLbl = new Label("目录默认排除：");
+        dirExclLbl.setMinWidth(Region.USE_PREF_SIZE);
+        TextField dirExclField = new TextField(
+                com.opsassistant.infrastructure.sftp.DirectoryExclusionMatcher.formatRulesText(
+                        ctx.getFileUploadService().getDefaultDirectoryExclusions()));
+        dirExclField.setPromptText(".git, node_modules, __pycache__, *.log");
+        HBox.setHgrow(dirExclField, Priority.ALWAYS);
+
+        Button saveExclBtn = new Button("保存规则");
+        saveExclBtn.getStyleClass().add("secondary-button");
+        saveExclBtn.setMinWidth(Region.USE_PREF_SIZE);
+        saveExclBtn.setOnAction(e -> {
+            List<String> parsed = com.opsassistant.infrastructure.sftp.DirectoryExclusionMatcher
+                    .parseRulesText(dirExclField.getText());
+            ctx.getFileUploadService().setDefaultDirectoryExclusions(parsed);
+            dirExclField.setText(com.opsassistant.infrastructure.sftp.DirectoryExclusionMatcher.formatRulesText(parsed));
+            UiDialogs.showInfo(getWindow(), "目录排除规则已保存",
+                    "已更新目录上传默认排除规则（共 " + parsed.size() + " 条）",
+                    parsed.isEmpty() ? "当前无默认排除规则" : String.join("、", parsed));
+        });
+
+        HBox historyAndExclRow = new HBox(8,
+                historyRetLbl, historyRetentionSpinner, historyDaysLbl, purgeHistoryBtn,
+                dirExclLbl, dirExclField, saveExclBtn);
+        historyAndExclRow.setAlignment(Pos.CENTER_LEFT);
+
+        card.getChildren().addAll(title, row, backupRow, autoReconnectCheck, integrityRow, historyAndExclRow);
         return card;
+    }
+
+    private void cleanupExpiredRemoteBackupsNow() {
+        if (!ctx.getServerConnectionService().isConnected()) {
+            UiDialogs.showError(getWindow(), "未连接服务器", "请先连接服务器后再清理远程目录中的过期备份文件。", null);
+            return;
+        }
+        String remoteDir = ctx.getServerConnectionService().getCurrentRemoteDir();
+        int days = ctx.getFileUploadService().getBackupRetentionDays();
+        boolean confirmed = UiDialogs.showConfirm(getWindow(),
+                "清理过期备份文件",
+                "确认清理远程目录 " + remoteDir + " 中超过 " + days + " 天的应用备份？",
+                "仅清理本应用创建的 .servermanage-backup-*.bak 文件，不会触碰任何业务文件。");
+        if (!confirmed) return;
+
+        ctx.getBackgroundExecutor().submit(() -> {
+            try {
+                List<String> removed = ctx.getFileUploadService().cleanupExpiredBackups(remoteDir, java.time.Instant.now());
+                Platform.runLater(() -> UiDialogs.showInfo(getWindow(), "备份清理完成",
+                        removed.isEmpty() ? "当前目录没有已过期的备份文件" : "已清理 " + removed.size() + " 个过期备份文件",
+                        removed.isEmpty() ? "目录：" + remoteDir : String.join("\n", removed)));
+            } catch (Exception ex) {
+                Platform.runLater(() -> UiDialogs.showError(getWindow(), "清理过期备份失败", ex.getMessage(), ex.toString()));
+            }
+        });
     }
 
     private void addRow(GridPane grid, int row, String label, javafx.scene.Node node) {

@@ -4,42 +4,110 @@ import com.opsassistant.domain.server.ConnectionState;
 import com.opsassistant.domain.server.HostKeyInfo;
 import com.opsassistant.domain.server.RemoteFileEntry;
 import com.opsassistant.domain.server.ServerProfile;
+import com.opsassistant.domain.transfer.SafeDownloadOptions;
+import com.opsassistant.domain.transfer.SafeDownloadResult;
+import com.opsassistant.infrastructure.persistence.AppSettingRepository;
 import com.opsassistant.infrastructure.persistence.ServerProfileRepository;
 import com.opsassistant.infrastructure.security.SessionSecretStore;
 import com.opsassistant.infrastructure.sftp.HostKeyPromptCallback;
 import com.opsassistant.infrastructure.sftp.SftpException;
 import com.opsassistant.infrastructure.sftp.SftpGateway;
 import com.opsassistant.infrastructure.sftp.SshShellSession;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 public class ServerConnectionService {
+    private static final Logger log = LoggerFactory.getLogger(ServerConnectionService.class);
+    private static final long DEFAULT_HEALTH_INTERVAL_MS = 8_000L;
+    private static final int MAX_AUTO_RECONNECT_ATTEMPTS = 2;
+    private static final long AUTO_RECONNECT_DELAY_MS = 1_500L;
+
     private final ServerProfileRepository repository;
+    private final AppSettingRepository settingRepository;
     private final SessionSecretStore secretStore;
-    private final Supplier<SftpGateway> gatewayFactory;
+    private volatile Supplier<SftpGateway> gatewayFactory;
 
     private final Object connectLock = new Object();
     private volatile SftpGateway activeGateway;
     private volatile ServerProfile activeServer;
+    private volatile ServerProfile lastAttemptedServer;
     private volatile ConnectionState connectionState = ConnectionState.DISCONNECTED;
+    private volatile String lastStateDetail = "尚未连接服务器";
     private volatile String currentRemoteDir = "/";
+    private volatile boolean manualDisconnectRequested = false;
+    private volatile boolean autoReconnectEnabled = false;
+    private volatile long healthIntervalMs = DEFAULT_HEALTH_INTERVAL_MS;
+    private final AtomicInteger consecutiveHealthFailures = new AtomicInteger(0);
+    private final AtomicBoolean reconnecting = new AtomicBoolean(false);
     private final List<BiConsumer<ServerProfile, ConnectionState>> listeners = new CopyOnWriteArrayList<>();
+
+    private final ScheduledExecutorService healthScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "sftp-health-probe");
+        t.setDaemon(true);
+        return t;
+    });
+    private volatile ScheduledFuture<?> healthTask;
 
     public ServerConnectionService(ServerProfileRepository repository,
                                    SessionSecretStore secretStore,
                                    Supplier<SftpGateway> gatewayFactory) {
+        this(repository, null, secretStore, gatewayFactory);
+    }
+
+    public ServerConnectionService(ServerProfileRepository repository,
+                                   AppSettingRepository settingRepository,
+                                   SessionSecretStore secretStore,
+                                   Supplier<SftpGateway> gatewayFactory) {
         this.repository = repository;
+        this.settingRepository = settingRepository;
         this.secretStore = secretStore;
         this.gatewayFactory = gatewayFactory;
+        if (settingRepository != null) {
+            this.autoReconnectEnabled = settingRepository.get(AppSettingRepository.KEY_AUTO_RECONNECT_ENABLED)
+                    .map(Boolean::parseBoolean)
+                    .orElse(false);
+        }
+    }
+
+    public void setGatewayFactory(Supplier<SftpGateway> gatewayFactory) {
+        if (gatewayFactory != null) {
+            this.gatewayFactory = gatewayFactory;
+        }
+    }
+
+    public void setHealthCheckIntervalMillis(long intervalMs) {
+        this.healthIntervalMs = Math.max(200L, intervalMs);
+        if (connectionState.isOperational()) {
+            scheduleHealthProbe();
+        }
+    }
+
+    public boolean isAutoReconnectEnabled() {
+        return autoReconnectEnabled;
+    }
+
+    public void setAutoReconnectEnabled(boolean enabled) {
+        this.autoReconnectEnabled = enabled;
+        if (settingRepository != null) {
+            settingRepository.set(AppSettingRepository.KEY_AUTO_RECONNECT_ENABLED, String.valueOf(enabled));
+        }
     }
 
     public List<ServerProfile> listProfiles() {
@@ -116,12 +184,18 @@ public class ServerConnectionService {
         listeners.add(listener);
     }
 
+    public String getLastStateDetail() {
+        return lastStateDetail;
+    }
+
     public String connect(ServerProfile profile,
                           String passwordOverride,
                           String passphraseOverride,
                           HostKeyPromptCallback uiHostKeyCallback) {
         synchronized (connectLock) {
-            disconnect();
+            disconnectInternal(true);
+            manualDisconnectRequested = false;
+            consecutiveHealthFailures.set(0);
 
             String password = (passwordOverride != null && !passwordOverride.isEmpty())
                     ? passwordOverride
@@ -139,7 +213,8 @@ public class ServerConnectionService {
 
             // Reload latest saved fingerprint from DB if profile exists
             ServerProfile effective = repository.findById(profile.getId()).orElse(profile);
-            updateState(effective, ConnectionState.CONNECTING);
+            this.lastAttemptedServer = effective;
+            updateState(effective, ConnectionState.CONNECTING, "正在连接 " + effective.getName() + "...");
 
             SftpGateway gateway = gatewayFactory.get();
             HostKeyPromptCallback persistingCallback = new HostKeyPromptCallback() {
@@ -176,18 +251,32 @@ public class ServerConnectionService {
                 this.activeGateway = gateway;
                 this.activeServer = effective;
                 this.currentRemoteDir = initialDir;
-                updateState(effective, ConnectionState.CONNECTED);
+                consecutiveHealthFailures.set(0);
+                updateState(effective, ConnectionState.CONNECTED, "已连接到 " + effective.getName());
+                scheduleHealthProbe();
                 return initialDir;
             } catch (SftpException e) {
                 gateway.disconnect();
-                updateState(effective, ConnectionState.ERROR);
+                ConnectionState errState = classifyFailureState(e);
+                updateState(effective, errState, e.getUserMessage());
                 throw e;
             } catch (RuntimeException e) {
                 gateway.disconnect();
-                updateState(effective, ConnectionState.ERROR);
+                updateState(effective, ConnectionState.ERROR, e.getMessage());
                 throw e;
             }
         }
+    }
+
+    private ConnectionState classifyFailureState(SftpException e) {
+        if (e == null || e.getKind() == null) {
+            return ConnectionState.ERROR;
+        }
+        return switch (e.getKind()) {
+            case AUTH_FAILED, PRIVATE_KEY_INVALID -> ConnectionState.AUTH_FAILED;
+            case HOST_KEY_MISMATCH, HOST_KEY_REJECTED -> ConnectionState.HOST_KEY_MISMATCH;
+            default -> ConnectionState.ERROR;
+        };
     }
 
     public void testConnection(ServerProfile profile,
@@ -234,6 +323,13 @@ public class ServerConnectionService {
     }
 
     public void disconnect() {
+        manualDisconnectRequested = true;
+        disconnectInternal(true);
+    }
+
+    private void disconnectInternal(boolean emitDisconnected) {
+        cancelHealthProbe();
+        consecutiveHealthFailures.set(0);
         SftpGateway gw = this.activeGateway;
         this.activeGateway = null;
         this.activeServer = null;
@@ -241,7 +337,164 @@ public class ServerConnectionService {
         if (gw != null) {
             gw.disconnect();
         }
-        updateState(null, ConnectionState.DISCONNECTED);
+        if (emitDisconnected) {
+            updateState(null, ConnectionState.DISCONNECTED, "已断开服务器连接");
+        }
+    }
+
+    /**
+     * Triggers an immediate asynchronous health check (e.g., after an upload error, so upload failures
+     * never assume disconnection without verifying at the connection layer).
+     */
+    public void checkHealthAsync() {
+        if (!healthScheduler.isShutdown()) {
+            healthScheduler.execute(this::checkHealthOnce);
+        }
+    }
+
+    /**
+     * Performs one lightweight liveness check on the active SSH/SFTP session and updates ConnectionState
+     * automatically if the remote session dropped.
+     */
+    public boolean checkHealthOnce() {
+        SftpGateway gw = this.activeGateway;
+        ServerProfile srv = this.activeServer;
+        if (gw == null || srv == null) {
+            if (connectionState.isOperational()) {
+                updateState(null, ConnectionState.DISCONNECTED, "服务器会话已断开");
+            }
+            return false;
+        }
+
+        // Fast check: underlying transport already closed
+        if (!gw.isConnected()) {
+            handleDetectedDisconnect(srv, "检测到 SSH/SFTP 连接已断开");
+            return false;
+        }
+
+        boolean healthy = gw.checkHealth();
+        if (healthy) {
+            consecutiveHealthFailures.set(0);
+            if (connectionState == ConnectionState.UNSTABLE) {
+                updateState(srv, ConnectionState.CONNECTED, "已恢复稳定连接：" + srv.getName());
+            }
+            return true;
+        }
+
+        int failures = consecutiveHealthFailures.incrementAndGet();
+        if (!gw.isConnected() || failures >= 2) {
+            handleDetectedDisconnect(srv, "健康检查连续失败，SSH/SFTP 会话已中断");
+            return false;
+        }
+
+        // First transient failure -> mark UNSTABLE without prematurely destroying active session
+        if (connectionState == ConnectionState.CONNECTED) {
+            updateState(srv, ConnectionState.UNSTABLE, "连接探测超时，网络可能不稳定");
+        }
+        return false;
+    }
+
+    private void handleDetectedDisconnect(ServerProfile droppedServer, String reason) {
+        if (manualDisconnectRequested) {
+            return;
+        }
+        boolean allowAutoReconnect = isAutoReconnectEnabled()
+                && droppedServer != null
+                && droppedServer.getHostKeyFingerprint() != null
+                && !droppedServer.getHostKeyFingerprint().isBlank()
+                && reconnecting.compareAndSet(false, true);
+
+        disconnectInternal(false);
+        updateState(droppedServer, ConnectionState.DISCONNECTED, reason);
+
+        if (allowAutoReconnect && !healthScheduler.isShutdown()) {
+            healthScheduler.schedule(() -> attemptControlledAutoReconnect(droppedServer),
+                    AUTO_RECONNECT_DELAY_MS, TimeUnit.MILLISECONDS);
+        } else if (allowAutoReconnect) {
+            reconnecting.set(false);
+        }
+    }
+
+    private void attemptControlledAutoReconnect(ServerProfile target) {
+        try {
+            for (int attempt = 1; attempt <= MAX_AUTO_RECONNECT_ATTEMPTS; attempt++) {
+                if (manualDisconnectRequested || isConnected() || healthScheduler.isShutdown()) {
+                    return;
+                }
+                log.info("Auto-reconnect attempt {}/{} for {}", attempt, MAX_AUTO_RECONNECT_ATTEMPTS, target.getName());
+                try {
+                    // Strictly reject unknown host keys during silent auto-reconnect; never loop on auth/hostkey errors
+                    connect(target, null, null, new HostKeyPromptCallback() {
+                        @Override public boolean confirmUnknownHostKey(HostKeyInfo info) { return false; }
+                        @Override public void onHostKeyMismatch(HostKeyInfo info) {}
+                        @Override public void onHostKeyAccepted(HostKeyInfo info) {}
+                    });
+                    return;
+                } catch (SftpException e) {
+                    if (e.getKind() == SftpException.ErrorKind.AUTH_FAILED
+                            || e.getKind() == SftpException.ErrorKind.PRIVATE_KEY_INVALID
+                            || e.getKind() == SftpException.ErrorKind.HOST_KEY_MISMATCH
+                            || e.getKind() == SftpException.ErrorKind.HOST_KEY_REJECTED) {
+                        log.warn("Stopping auto-reconnect permanently due to {}: {}", e.getKind(), e.getUserMessage());
+                        return;
+                    }
+                    if (attempt < MAX_AUTO_RECONNECT_ATTEMPTS) {
+                        try {
+                            Thread.sleep(AUTO_RECONNECT_DELAY_MS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                } catch (Exception e) {
+                    if (attempt < MAX_AUTO_RECONNECT_ATTEMPTS) {
+                        try {
+                            Thread.sleep(AUTO_RECONNECT_DELAY_MS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                }
+            }
+        } finally {
+            reconnecting.set(false);
+        }
+    }
+
+    private void scheduleHealthProbe() {
+        cancelHealthProbe();
+        if (healthScheduler.isShutdown()) return;
+        long interval = this.healthIntervalMs;
+        healthTask = healthScheduler.scheduleWithFixedDelay(() -> {
+            try {
+                if (activeGateway != null) {
+                    checkHealthOnce();
+                }
+            } catch (Exception e) {
+                log.debug("Health probe tick error: {}", e.getMessage());
+            }
+        }, interval, interval, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelHealthProbe() {
+        ScheduledFuture<?> task = this.healthTask;
+        this.healthTask = null;
+        if (task != null) {
+            task.cancel(false);
+        }
+    }
+
+    public void shutdown() {
+        manualDisconnectRequested = true;
+        cancelHealthProbe();
+        disconnectInternal(false);
+        healthScheduler.shutdownNow();
+        try {
+            healthScheduler.awaitTermination(2, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**
@@ -254,6 +507,10 @@ public class ServerConnectionService {
 
     public ServerProfile getActiveServer() {
         return activeServer;
+    }
+
+    public ServerProfile getLastAttemptedServer() {
+        return lastAttemptedServer;
     }
 
     public ConnectionState getConnectionState() {
@@ -284,6 +541,21 @@ public class ServerConnectionService {
                              AtomicBoolean cancelFlag, LongConsumer progressCallback) {
         SftpGateway gw = getActiveGateway();
         gw.downloadFile(remoteFullPath, localTarget, cancelFlag, progressCallback);
+    }
+
+    public SafeDownloadResult downloadFileSafely(String remoteFullPath, Path localTarget,
+                                                 SafeDownloadOptions options,
+                                                 AtomicBoolean cancelFlag, LongConsumer progressCallback) {
+        SftpGateway gw = getActiveGateway();
+        return gw.downloadFileSafely(remoteFullPath, localTarget, options, cancelFlag, progressCallback);
+    }
+
+    public void deleteManagedTempFile(String remoteTempFullPath) {
+        getActiveGateway().deleteManagedTempFile(remoteTempFullPath);
+    }
+
+    public List<String> cleanupExpiredBackups(String remoteDir, int retentionDays, Instant now) {
+        return getActiveGateway().cleanupExpiredBackups(remoteDir, retentionDays, now);
     }
 
     public void deleteRemoteFile(RemoteFileEntry entry) {
@@ -329,8 +601,9 @@ public class ServerConnectionService {
         }
     }
 
-    private void updateState(ServerProfile server, ConnectionState state) {
+    private void updateState(ServerProfile server, ConnectionState state, String detail) {
         this.connectionState = state;
+        this.lastStateDetail = detail == null ? state.getDisplayName() : detail;
         for (BiConsumer<ServerProfile, ConnectionState> listener : listeners) {
             listener.accept(server, state);
         }

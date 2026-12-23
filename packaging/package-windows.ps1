@@ -88,32 +88,42 @@ try {
     }
 
     if (-not $replacedAll) {
-        $finalAppSub = Join-Path $finalAppDir "app"
-        if (Test-Path $finalAppSub) {
-            Remove-Item -Recurse -Force $finalAppSub
-        }
-        Copy-Item -Recurse -Force (Join-Path $stagedAppDir "app") $finalAppSub
-        Copy-Item -Force (Join-Path $stagedAppDir "OpsKnowledgeSftp.exe") (Join-Path $finalAppDir "OpsKnowledgeSftp.exe")
-        Copy-Item -Force (Join-Path $stagedAppDir "OpsKnowledgeSftp.ico") (Join-Path $finalAppDir "OpsKnowledgeSftp.ico") -ErrorAction SilentlyContinue
+        try {
+            $finalAppSub = Join-Path $finalAppDir "app"
+            if (Test-Path $finalAppSub) {
+                Remove-Item -Recurse -Force $finalAppSub -ErrorAction Stop
+            }
+            Copy-Item -Recurse -Force (Join-Path $stagedAppDir "app") $finalAppSub -ErrorAction Stop
+            Copy-Item -Force (Join-Path $stagedAppDir "OpsKnowledgeSftp.exe") (Join-Path $finalAppDir "OpsKnowledgeSftp.exe") -ErrorAction Stop
+            Copy-Item -Force (Join-Path $stagedAppDir "OpsKnowledgeSftp.ico") (Join-Path $finalAppDir "OpsKnowledgeSftp.ico") -ErrorAction SilentlyContinue
 
-        # Restore all runtime files (skipping only identical MSVC DLLs temporarily locked by shell extensions)
-        $stagedRuntime = Join-Path $stagedAppDir "runtime"
-        $finalRuntime = Join-Path $finalAppDir "runtime"
-        New-Item -ItemType Directory -Force -Path $finalRuntime | Out-Null
-        Get-ChildItem -Path $stagedRuntime -Recurse | ForEach-Object {
-            $rel = $_.FullName.Substring($stagedRuntime.Length).TrimStart('\')
-            $dest = Join-Path $finalRuntime $rel
-            if ($_.PSIsContainer) {
-                New-Item -ItemType Directory -Force -Path $dest | Out-Null
-            } else {
-                $parent = Split-Path -Parent $dest
-                if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-                try {
-                    Copy-Item -Force -Path $_.FullName -Destination $dest -ErrorAction Stop
-                } catch {
-                    if (-not (Test-Path $dest)) { throw }
+            # Restore all runtime files (skipping only identical MSVC DLLs temporarily locked by shell extensions)
+            $stagedRuntime = Join-Path $stagedAppDir "runtime"
+            $finalRuntime = Join-Path $finalAppDir "runtime"
+            New-Item -ItemType Directory -Force -Path $finalRuntime | Out-Null
+            Get-ChildItem -Path $stagedRuntime -Recurse | ForEach-Object {
+                $rel = $_.FullName.Substring($stagedRuntime.Length).TrimStart('\')
+                $dest = Join-Path $finalRuntime $rel
+                if ($_.PSIsContainer) {
+                    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+                } else {
+                    $parent = Split-Path -Parent $dest
+                    if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+                    try {
+                        Copy-Item -Force -Path $_.FullName -Destination $dest -ErrorAction Stop
+                    } catch {
+                        if (-not (Test-Path $dest)) { throw }
+                    }
                 }
             }
+        } catch {
+            $altAppDir = Join-Path $distDir "OpsKnowledgeSftp-$appVersion"
+            Write-Host "检测到 OpsKnowledgeSftp.exe 正在运行，不强制关闭用户窗口，已将新版本免安装镜像输出至：$altAppDir" -ForegroundColor Yellow
+            if (Test-Path $altAppDir) {
+                Remove-Item -Recurse -Force $altAppDir
+            }
+            Move-Item -Path $stagedAppDir -Destination $altAppDir -Force
+            $finalAppDir = $altAppDir
         }
     }
 

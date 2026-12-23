@@ -1,6 +1,7 @@
 package com.opsassistant.application;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.opsassistant.domain.wallpaper.AppearanceMode;
 import com.opsassistant.domain.wallpaper.WallpaperConfig;
 import com.opsassistant.domain.wallpaper.WallpaperItem;
 import com.opsassistant.infrastructure.persistence.AppSettingRepository;
@@ -43,8 +44,10 @@ public class WallpaperService {
     private final WallpaperEngineScanner scanner;
     private final Path cacheDir;
     private final List<Consumer<WallpaperConfig>> listeners = new CopyOnWriteArrayList<>();
+    private final List<Consumer<AppearanceMode>> modeListeners = new CopyOnWriteArrayList<>();
 
     private volatile WallpaperConfig currentConfig;
+    private volatile AppearanceMode appearanceMode;
 
     public WallpaperService(AppSettingRepository settingRepository,
                             ObjectMapper objectMapper,
@@ -54,6 +57,38 @@ public class WallpaperService {
         this.scanner = new WallpaperEngineScanner(objectMapper);
         this.cacheDir = dataDir.resolve("wallpaper-cache");
         this.currentConfig = loadConfig();
+        this.appearanceMode = loadAppearanceMode(this.currentConfig);
+    }
+
+    public AppearanceMode getAppearanceMode() {
+        return appearanceMode;
+    }
+
+    public boolean isFocusMode() {
+        return appearanceMode == AppearanceMode.FOCUS;
+    }
+
+    public void addAppearanceModeListener(Consumer<AppearanceMode> listener) {
+        modeListeners.add(listener);
+    }
+
+    public void setAppearanceMode(AppearanceMode mode) {
+        AppearanceMode target = mode == null ? AppearanceMode.FOCUS : mode;
+        this.appearanceMode = target;
+        settingRepository.set(AppSettingRepository.KEY_UI_APPEARANCE_MODE, target.name());
+        for (Consumer<AppearanceMode> listener : modeListeners) {
+            try {
+                listener.accept(target);
+            } catch (Exception e) {
+                log.debug("Appearance mode listener failed", e);
+            }
+        }
+    }
+
+    public AppearanceMode toggleAppearanceMode() {
+        AppearanceMode next = isFocusMode() ? AppearanceMode.PERSONALIZED : AppearanceMode.FOCUS;
+        setAppearanceMode(next);
+        return next;
     }
 
     public WallpaperConfig getConfig() {
@@ -97,6 +132,9 @@ public class WallpaperService {
         cfg.setWorkshopId(item.id());
         cfg.setLocalFilePath("");
         cfg.setTitle(item.title());
+        if (isFocusMode()) {
+            setAppearanceMode(AppearanceMode.PERSONALIZED);
+        }
         updateConfig(cfg);
     }
 
@@ -108,6 +146,9 @@ public class WallpaperService {
         cfg.setWorkshopId("");
         cfg.setLocalFilePath(file.toAbsolutePath().normalize().toString());
         cfg.setTitle(file.getFileName().toString());
+        if (isFocusMode()) {
+            setAppearanceMode(AppearanceMode.PERSONALIZED);
+        }
         updateConfig(cfg);
     }
 
@@ -147,6 +188,9 @@ public class WallpaperService {
         cfg.setBlurRadius(Math.min(6, agy.glassBlur()));
         cfg.setAudioEnabled(agy.liveAudio());
         cfg.setEcoPauseOnBlur(agy.livePauseBlur());
+        if (isFocusMode()) {
+            setAppearanceMode(AppearanceMode.PERSONALIZED);
+        }
         updateConfig(cfg);
         return Optional.of(item);
     }
@@ -197,6 +241,22 @@ public class WallpaperService {
             if (name.endsWith(ext)) return true;
         }
         return false;
+    }
+
+    private AppearanceMode loadAppearanceMode(WallpaperConfig existingWallpaper) {
+        Optional<String> saved = settingRepository.get(AppSettingRepository.KEY_UI_APPEARANCE_MODE);
+        if (saved.isPresent()) {
+            AppearanceMode parsed = AppearanceMode.fromStoredValue(saved.get());
+            if (parsed != null) {
+                return parsed;
+            }
+        }
+        // Preserve existing users' personalized wallpaper preference upon upgrade;
+        // default to FOCUS mode on clean fresh installations.
+        if (existingWallpaper != null && existingWallpaper.hasActiveSource()) {
+            return AppearanceMode.PERSONALIZED;
+        }
+        return AppearanceMode.FOCUS;
     }
 
     private WallpaperConfig loadConfig() {

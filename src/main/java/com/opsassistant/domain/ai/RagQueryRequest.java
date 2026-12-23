@@ -5,5 +5,15 @@ public record RagQueryRequest(
         String appNameFilter,
         String serverTagFilter,
         String versionFilter,
-        boolean allowGeneralAdviceFallback
-) {}
+        boolean allowGeneralAdviceFallback,
+        boolean includeDrafts,
+        boolean includeOutdated
+) {
+    public RagQueryRequest(String question,
+                           String appNameFilter,
+                           String serverTagFilter,
+                           String versionFilter,
+                           boolean allowGeneralAdviceFallback) {
+        this(question, appNameFilter, serverTagFilter, versionFilter, allowGeneralAdviceFallback, false, false);
+    }
+}

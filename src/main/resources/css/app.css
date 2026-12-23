@@ -383,6 +383,14 @@
     -fx-padding: 10 14 10 14;
 }
 
+.banner-danger {
+    -fx-background-color: rgba(244, 63, 94, 0.18);
+    -fx-border-color: rgba(251, 113, 133, 0.55);
+    -fx-border-radius: 12;
+    -fx-background-radius: 12;
+    -fx-padding: 10 14 10 14;
+}
+
 .banner-verified {
     -fx-background-color: linear-gradient(to right, rgba(16, 185, 129, 0.16), rgba(6, 182, 212, 0.16));
     -fx-border-color: rgba(52, 211, 153, 0.45);
@@ -1289,4 +1297,121 @@
     -fx-background-insets: 0;
     -fx-padding: 7;
     -fx-cursor: hand;
+}
+
+/* ==========================================================================
+   P1-1: Focus Mode (High-Contrast Operations UI, No Wallpaper Competition)
+   ========================================================================== */
+.focus-fab {
+    -fx-background-color: rgba(255, 255, 255, 0.10);
+    -fx-border-color: rgba(148, 163, 184, 0.42);
+    -fx-text-fill: #f1f5f9;
+    -fx-font-weight: bold;
+    -fx-font-size: 12px;
+    -fx-background-radius: 999;
+    -fx-border-radius: 999;
+    -fx-padding: 5 13 5 13;
+    -fx-cursor: hand;
+}
+
+.focus-fab:hover {
+    -fx-background-color: rgba(16, 185, 129, 0.24);
+    -fx-border-color: rgba(52, 211, 153, 0.55);
+    -fx-text-fill: #ffffff;
+}
+
+.focus-fab-active {
+    -fx-background-color: linear-gradient(to right, #059669, #0d9488);
+    -fx-border-color: rgba(167, 243, 208, 0.55);
+    -fx-text-fill: #ffffff;
+}
+
+.focus-mode {
+    -fx-background-color: #0b1021;
+}
+
+.focus-mode .top-bar,
+.focus-mode .footer-bar {
+    -fx-background-color: #111830;
+    -fx-border-color: rgba(148, 163, 184, 0.24);
+}
+
+.focus-mode .nav-rail {
+    -fx-background-color: #0f162c;
+    -fx-border-color: transparent rgba(148, 163, 184, 0.22) transparent transparent;
+}
+
+.focus-mode .card,
+.focus-mode .metrics-card {
+    -fx-background-color: #151d38;
+    -fx-border-color: rgba(148, 163, 184, 0.28);
+}
+
+.focus-mode .subpanel-card {
+    -fx-background-color: #182140;
+    -fx-border-color: rgba(167, 139, 250, 0.36);
+}
+
+.focus-mode .metric-tile,
+.focus-mode .citation-card {
+    -fx-background-color: #1c2648;
+    -fx-border-color: rgba(148, 163, 184, 0.28);
+}
+
+.focus-mode .muted-text,
+.focus-mode .upload-muted-text {
+    -fx-text-fill: #cbd5e1;
+}
+
+.focus-mode .text-field,
+.focus-mode .password-field,
+.focus-mode .text-area {
+    -fx-background-color: #0d1428;
+    -fx-control-inner-background: #0d1428;
+    -fx-prompt-text-fill: #94a3b8;
+    -fx-border-color: rgba(148, 163, 184, 0.34);
+}
+
+.focus-mode .text-area .content {
+    -fx-background-color: #0d1428;
+}
+
+/* ==========================================================================
+   P1-2: Responsive Two-Line Knowledge Base Card List
+   ========================================================================== */
+.kb-card-list .list-cell {
+    -fx-padding: 6 8 6 8;
+    -fx-background-color: transparent;
+}
+
+.kb-card-list .list-cell:filled:hover {
+    -fx-background-color: rgba(139, 92, 246, 0.18);
+    -fx-background-radius: 10;
+}
+
+.kb-card-list .list-cell:filled:selected,
+.kb-card-list .list-cell:filled:selected:focused {
+    -fx-background-color: linear-gradient(to right, #c4b5fd, #e9d5ff, #bae6fd);
+    -fx-background-radius: 10;
+}
+
+.kb-card-title {
+    -fx-font-size: 13.5px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #f8fafc;
+}
+
+.kb-card-meta {
+    -fx-font-size: 12px;
+    -fx-text-fill: #cbd5e1;
+}
+
+.kb-card-list .list-cell:filled:selected .kb-card-title,
+.kb-card-list .list-cell:filled:selected .kb-card-meta,
+.kb-card-list .list-cell:filled:selected .label {
+    -fx-text-fill: #0f172a;
+}
+
+.kb-card-list .list-cell:filled:selected .badge {
+    -fx-text-fill: #0f172a;
 }

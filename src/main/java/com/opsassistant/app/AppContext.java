@@ -3,6 +3,7 @@ package com.opsassistant.app;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.opsassistant.application.AiProviderService;
+import com.opsassistant.application.FileDownloadService;
 import com.opsassistant.application.FileUploadService;
 import com.opsassistant.application.KnowledgeService;
 import com.opsassistant.application.RagService;
@@ -18,6 +19,7 @@ import com.opsassistant.infrastructure.persistence.AppSettingRepository;
 import com.opsassistant.infrastructure.persistence.DatabaseManager;
 import com.opsassistant.infrastructure.persistence.KnowledgeRepository;
 import com.opsassistant.infrastructure.persistence.ServerProfileRepository;
+import com.opsassistant.infrastructure.persistence.UploadJobRepository;
 import com.opsassistant.infrastructure.rag.ChineseKeywordScorer;
 import com.opsassistant.infrastructure.rag.MarkdownChunker;
 import com.opsassistant.infrastructure.security.LocalSecretVault;
@@ -38,10 +40,12 @@ public class AppContext {
     private final AiProviderRepository aiProviderRepository;
     private final KnowledgeRepository knowledgeRepository;
     private final AppSettingRepository appSettingRepository;
+    private final UploadJobRepository uploadJobRepository;
     private final AiClient aiClient;
     private final ServerConnectionService serverConnectionService;
     private final ServerMetricsMonitorService serverMetricsMonitorService;
     private final FileUploadService fileUploadService;
+    private final FileDownloadService fileDownloadService;
     private final AiProviderService aiProviderService;
     private final KnowledgeService knowledgeService;
     private final RagService ragService;
@@ -62,12 +66,14 @@ public class AppContext {
         this.aiProviderRepository = new AiProviderRepository(databaseManager, objectMapper);
         this.knowledgeRepository = new KnowledgeRepository(databaseManager, objectMapper);
         this.appSettingRepository = new AppSettingRepository(databaseManager);
+        this.uploadJobRepository = new UploadJobRepository(databaseManager);
 
         this.aiClient = new OpenAiCompatibleAiClient(objectMapper);
         this.serverConnectionService = new ServerConnectionService(
-                serverProfileRepository, secretStore, MinaSftpGateway::new);
+                serverProfileRepository, appSettingRepository, secretStore, MinaSftpGateway::new);
         this.serverMetricsMonitorService = new ServerMetricsMonitorService(serverConnectionService);
-        this.fileUploadService = new FileUploadService(serverConnectionService);
+        this.fileUploadService = new FileUploadService(serverConnectionService, appSettingRepository, uploadJobRepository);
+        this.fileDownloadService = new FileDownloadService(serverConnectionService);
         this.aiProviderService = new AiProviderService(
                 aiProviderRepository, appSettingRepository, secretStore, aiClient);
         this.aiProviderService.ensureDefaultPresetsIfEmpty();
@@ -91,11 +97,13 @@ public class AppContext {
     public Path getDataDir() { return dataDir; }
     public DatabaseManager getDatabaseManager() { return databaseManager; }
     public AppSettingRepository getAppSettingRepository() { return appSettingRepository; }
+    public UploadJobRepository getUploadJobRepository() { return uploadJobRepository; }
     public LocalSecretVault getSecretVault() { return secretVault; }
     public SessionSecretStore getSecretStore() { return secretStore; }
     public ServerConnectionService getServerConnectionService() { return serverConnectionService; }
     public ServerMetricsMonitorService getServerMetricsMonitorService() { return serverMetricsMonitorService; }
     public FileUploadService getFileUploadService() { return fileUploadService; }
+    public FileDownloadService getFileDownloadService() { return fileDownloadService; }
     public AiProviderService getAiProviderService() { return aiProviderService; }
     public KnowledgeService getKnowledgeService() { return knowledgeService; }
     public RagService getRagService() { return ragService; }
@@ -106,6 +114,7 @@ public class AppContext {
 
     public void wipeAllLocalData() {
         fileUploadService.cancelAll();
+        fileDownloadService.cancelAll();
         serverConnectionService.disconnect();
         secretStore.clearAndWipeVault();
         databaseManager.wipeAllData();
@@ -115,7 +124,8 @@ public class AppContext {
     public void shutdown() {
         serverMetricsMonitorService.shutdown();
         fileUploadService.shutdown();
-        serverConnectionService.disconnect();
+        fileDownloadService.shutdown();
+        serverConnectionService.shutdown();
         secretStore.clearAll();
         backgroundExecutor.shutdownNow();
     }

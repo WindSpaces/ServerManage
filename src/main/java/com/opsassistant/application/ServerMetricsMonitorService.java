@@ -174,6 +174,11 @@ public class ServerMetricsMonitorService {
     }
 
     private void onConnectionStateChanged(ServerProfile server, ConnectionState state) {
+        if (state == ConnectionState.UNSTABLE) {
+            // Keep existing metrics history visible during transient instability
+            notifyListeners();
+            return;
+        }
         long newGen = sessionGeneration.incrementAndGet();
         synchronized (stateLock) {
             cancelScheduledLocked();
