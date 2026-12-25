@@ -6,9 +6,9 @@
 
 无需预先安装 Java，下载后双击即可完成安装（支持自定义安装路径、创建桌面/开始菜单快捷方式、免管理员权限安装与卸载）：
 
-- **最新正式版直链下载（v2.0.0）**：[ServerManage-2.0.0.exe](https://github.com/liuguoyu001/ServerManage/releases/download/v2.0.0/ServerManage-2.0.0.exe)（`113.44 MB`，支持从旧版平滑升级，迁移前自动执行 SQLite 一致性快照并校验 `data.db.pre-v4.bak` / `data.db.pre-v3.bak` / `data.db.pre-v2.bak`）
+- **最新正式版直链下载（v2.0.0）**：[ServerManage-2.0.0.exe](https://github.com/WindSpaces/ServerManage/releases/download/v2.0.0/ServerManage-2.0.0.exe)（`113.44 MB`，支持从旧版平滑升级，迁移前自动执行 SQLite 一致性快照并校验 `data.db.pre-v4.bak` / `data.db.pre-v3.bak` / `data.db.pre-v2.bak`）
 - **安装包 SHA-256 校验值**：`F54A0263994BABD8FF774E0810B3F5A8D0766D8E370801806CB7C3004735F572`
-- **发布页面与历史版本**：[GitHub Releases](https://github.com/liuguoyu001/ServerManage/releases) · [v2.0.0 发布详情](https://github.com/liuguoyu001/ServerManage/releases/tag/v2.0.0)
+- **发布页面与历史版本**：[GitHub Releases](https://github.com/WindSpaces/ServerManage/releases) · [v2.0.0 发布详情](https://github.com/WindSpaces/ServerManage/releases/tag/v2.0.0)
 - **完整更新记录**：[更新日志 (CHANGELOG.md)](./CHANGELOG.md)
 
 > 首次下载运行若出现 Windows SmartScreen 提示（因开源项目未购买商业代码签名证书），点击 **更多信息 → 仍要运行** 即可。
